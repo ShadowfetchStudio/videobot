@@ -158,3 +158,27 @@ def test_paged_native_controls_keep_selection_and_bound_widgets(qtbot):
     assert view._slots[0][1].isChecked()
     view.replace_rows(values)
     assert {i.row() for i in view.selectionModel().selectedRows()} == {100}
+
+
+def test_download_checked_only_due_jobs(qtbot, tmp_path, monkeypatch):
+    win = MainWindow(tmp_path / "q.sqlite3")
+    qtbot.addWidget(win)
+    options = win.options()
+    other, _ = win.store.add(Candidate("https://example.org/other"), options)
+    later = Candidate("https://example.org/later")
+    later_id, _ = win.store.add(later, options)
+    win.store.organize([later_id], not_before=4102444800)
+    win.search.setText("stale filter")
+    win.status_filter.setCurrentText("failed")
+    for candidate in [later, Candidate("https://example.org/now")]:
+        win.add_candidate(candidate.to_dict())
+    requests = []
+    monkeypatch.setattr(win, "start_task", requests.append)
+    win.download_btn.click()
+    ids = requests[0]["ids"]
+    assert len(ids) == 1 and ids[0] not in (other, later_id)
+    assert not win.search.text() and win.status_filter.currentText() == "All active"
+    win.select_all(False)
+    assert not win.download_btn.isEnabled()
+    assert win.checked_count.text() == "0 of 2 selected"
+    win.close()

@@ -23,4 +23,4 @@ coll=COLLECT(exe,a.binaries,a.datas,name='VideoBot')
 import sys
 if sys.platform=='darwin':
     app=BUNDLE(coll,name='VideoBot.app',icon=str(root/'build/VideoBot.icns'),bundle_identifier='com.shadowfetchstudio.videobot',
-               info_plist={'CFBundleShortVersionString':'2.3.0','NSHighResolutionCapable':True})
+               info_plist={'CFBundleShortVersionString':'2.4.0','NSHighResolutionCapable':True})

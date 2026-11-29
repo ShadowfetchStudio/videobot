@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl, QDateTime
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QUrl, QDateTime
 from shiboken6 import delete
 from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap, QIcon, QShortcut, QKeySequence
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
@@ -88,6 +88,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.action_buttons = {}
         self.candidates = []
+        self.checked_rows = set()
         self.closing = False
         self._thumbnail_reply = None
         self.editing_job = None
@@ -126,9 +127,7 @@ class MainWindow(QMainWindow):
         ):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(callback)
-        self.status.setText(
-            "Start with Check dependencies in Settings. Account authentication is session-only; reselect your account after restarting."
-        )
+        self.status.setText("Ready.")
         self.setAcceptDrops(True)
         size = self.store.setting("window_size", [1100, 760])
         area = self.screen().availableGeometry()
@@ -150,9 +149,7 @@ class MainWindow(QMainWindow):
         title = QLabel("VideoBot")
         title.setStyleSheet("font-size:28px;font-weight:700")
         header.addWidget(title)
-        header.addWidget(QLabel("Discover. Choose. Preserve."))
         header.addStretch()
-        header.addWidget(self.button("Setup && settings", lambda: self.tabs.setCurrentIndex(3)))
         header.addWidget(
             self.button(
                 "Help", lambda: QDesktopServices.openUrl(QUrl("https://github.com/ShadowfetchStudio/videobot#readme"))
@@ -170,7 +167,7 @@ class MainWindow(QMainWindow):
         self.urls = QPlainTextEdit()
         self.urls.setPlaceholderText("Paste video, playlist, channel or gallery URLs — one per line")
         self.urls.setMaximumHeight(105)
-        intro = QLabel("Add sources → inspect → choose items → queue. Nothing downloads until you run the queue.")
+        intro = QLabel("Paste your links and inspect them to choose what to download.")
         intro.setWordWrap(True)
         d.addWidget(intro)
         d.addWidget(self.urls)
@@ -178,10 +175,16 @@ class MainWindow(QMainWindow):
         self.inspect_btn = self.button("Inspect URLs", self.inspect, True)
         toolbar.addWidget(self.inspect_btn)
         toolbar.addWidget(self.button("Import URL file", self.import_urls))
-        toolbar.addWidget(self.button("Retry failed URLs", self.retry_inspection))
-        toolbar.addWidget(self.button("Select all", lambda: self.select_all(True)))
-        toolbar.addWidget(self.button("Select none", lambda: self.select_all(False)))
+        self.retry_urls_btn = self.button("Review failed URLs", self.retry_inspection)
+        toolbar.addWidget(self.retry_urls_btn)
         d.addLayout(toolbar)
+        selection = QHBoxLayout()
+        self.checked_count = QLabel()
+        selection.addWidget(self.checked_count)
+        selection.addStretch()
+        selection.addWidget(self.button("Select all", lambda: self.select_all(True)))
+        selection.addWidget(self.button("Select none", lambda: self.select_all(False)))
+        d.addLayout(selection)
         self.preview = QTableWidget(0, 5)
         self.preview.setHorizontalHeaderLabels(["Save", "Title / source", "Duration", "Available formats", "Creator"])
         self.preview.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -192,7 +195,7 @@ class MainWindow(QMainWindow):
         self.preview.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.preview.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview.itemSelectionChanged.connect(self.preview_selected)
-        self.preview.itemChanged.connect(self.update_actions)
+        self.preview.itemChanged.connect(self.preview_item_changed)
         d.addWidget(self.preview)
         detail = QHBoxLayout()
         self.thumb = QLabel("Thumbnail")
@@ -204,8 +207,13 @@ class MainWindow(QMainWindow):
         detail.addWidget(self.thumb)
         detail.addWidget(self.details, 1)
         d.addLayout(detail)
-        self.queue_btn = self.button("Queue selected videos", self.queue_selected, True)
-        d.addWidget(self.queue_btn)
+        actions = QHBoxLayout()
+        self.download_btn = self.button("Download selected", self.download_selected, True)
+        self.queue_btn = self.button("Queue for later", self.queue_selected)
+        actions.addWidget(self.download_btn)
+        actions.addWidget(self.queue_btn)
+        d.addLayout(actions)
+        self.urls.textChanged.connect(self.update_actions)
         self.tabs.addTab(discover, "1  Add sources")
         queue = QWidget()
         q = QVBoxLayout(queue)
@@ -586,7 +594,7 @@ class MainWindow(QMainWindow):
                 self._error(exc)
 
     def start_task(self, request):
-        if self.worker and self.worker.isRunning():
+        if self.worker is not None:
             return
         self.progress.setRange(0, 0)
         self.stop_btn.setEnabled(True)
@@ -599,7 +607,7 @@ class MainWindow(QMainWindow):
         self.update_actions()
 
     def inspect(self):
-        if self.worker and self.worker.isRunning():
+        if self.worker is not None:
             return
         try:
             urls = [line.strip() for line in self.urls.toPlainText().splitlines() if line.strip()]
@@ -609,7 +617,13 @@ class MainWindow(QMainWindow):
             self.store.set_setting("options", options.public_dict())
             self.failed_urls = []
             self.candidates = []
+            self.checked_rows.clear()
             self.preview.setRowCount(0)
+            if self._thumbnail_reply:
+                reply, self._thumbnail_reply = self._thumbnail_reply, None
+                reply.abort()
+            self.thumb.setText("Thumbnail")
+            self.details.setText("Select a result to preview it.")
             self.status.setText("Inspecting sources…")
             self.start_task({"action": "inspect", "urls": urls, "options": asdict(options)})
         except Exception as exc:
@@ -637,9 +651,21 @@ class MainWindow(QMainWindow):
         for col, value in enumerate(values, 1):
             self.preview.setItem(row, col, QTableWidgetItem(value))
 
+    def preview_item_changed(self, item):
+        if item.column() != 0:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self.checked_rows.add(item.row())
+        else:
+            self.checked_rows.discard(item.row())
+        self.update_actions()
+
     def select_all(self, selected):
-        for row in range(self.preview.rowCount()):
-            self.preview.item(row, 0).setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
+        self.checked_rows = set(range(self.preview.rowCount())) if selected else set()
+        with QSignalBlocker(self.preview):
+            for row in range(self.preview.rowCount()):
+                self.preview.item(row, 0).setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
+        self.update_actions()
 
     def preview_selected(self):
         row = self.preview.currentRow()
@@ -681,22 +707,49 @@ class MainWindow(QMainWindow):
         reply.finished.connect(loaded)
 
     def queue_selected(self):
+        self._submit_checked(download=False)
+
+    def download_selected(self):
+        self._submit_checked(download=True)
+
+    def _submit_checked(self, download):
+        if self.worker is not None:
+            return
         try:
             options = self.options()
+            checked_ids = set()
             added = 0
-            duplicates = 0
+            checked = 0
             for row, candidate in enumerate(self.candidates):
                 if self.preview.item(row, 0).checkState() == Qt.CheckState.Checked:
-                    _, new = self.store.add(candidate, options)
+                    job_id, new = self.store.add(candidate, options)
+                    checked_ids.add(job_id)
                     added += new
-                    duplicates += not new
+                    checked += 1
+            if not checked_ids:
+                return
             self.store.set_setting("options", options.public_dict())
+            self.search.clear()
+            self.status_filter.setCurrentText("All active")
             self.refresh_jobs()
             self.tabs.setCurrentIndex(1)
-            self.status.setText(
-                f"Queued {added}; already in queue/history: {duplicates}. Authentication selections apply when you run the queue."
-            )
+            if download:
+                now = time.time()
+                due = [
+                    job["id"]
+                    for job in self.rows
+                    if job["id"] in checked_ids and job["status"] == "queued" and job["not_before"] <= now
+                ]
+                if due:
+                    self.run_queue(due)
+                else:
+                    self.status.setText(
+                        "No selected download is due. Check Queue for scheduled or failed jobs and Library for saved media."
+                    )
+            else:
+                self.status.setText(f"Queued {added}. Already in queue or history: {checked - added}.")
         except Exception as exc:
+            self.refresh_jobs()
             self._error(exc)
 
     def run_queue(self, ids=None):
@@ -953,9 +1006,12 @@ class MainWindow(QMainWindow):
         self.library_summary.setText(
             f"{self.library.rowCount()} saved item(s). {len(self.library.selectionModel().selectedRows())} selected. Double-click to preview, mark a clip or transcribe."
         )
-        busy = bool(self.worker and self.worker.isRunning())
+        busy = self.worker is not None
         ids = set(self.selected_ids())
         selected = [r for r in self.rows if r["id"] in ids]
+        checked = len(self.checked_rows)
+        self.checked_count.setText(f"{checked} of {self.preview.rowCount()} selected")
+        self.retry_urls_btn.setVisible(bool(self.failed_urls))
         policies = {
             "run_queue": not busy and any(r["status"] == "queued" for r in self.rows),
             "run_selected": not busy and any(r["status"] == "queued" for r in selected),
@@ -969,11 +1025,10 @@ class MainWindow(QMainWindow):
             "verify_selected": not busy and any(r["status"] == "completed" for r in selected),
             "show_diagnostics": not busy,
             "relink_selected": not busy and any(r["status"] == "completed" for r in selected),
-            "queue_selected": any(
-                self.preview.item(i, 0) and self.preview.item(i, 0).checkState() == Qt.CheckState.Checked
-                for i in range(self.preview.rowCount())
-            ),
-            "inspect": not busy,
+            "queue_selected": not busy and checked > 0,
+            "download_selected": not busy and checked > 0,
+            "inspect": not busy and bool(self.urls.toPlainText().strip()),
+            "retry_inspection": not busy and bool(self.failed_urls),
             "organize_selected": any(r["status"] != "running" for r in selected),
         }
         for action, enabled in policies.items():

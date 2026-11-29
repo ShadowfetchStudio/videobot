@@ -2,7 +2,7 @@
 
 **Discover media, choose what to save, and keep a reliable download library.**
 
-VideoBot is a Python/PySide6 desktop app and headless CLI built around yt-dlp, Playwright and FFmpeg. Version 2.3 focuses on Apple silicon Macs: reliable queue selection, verified recovery/import, portable collections, reviewed transcripts, saved excerpts, indexed phrase search and optional background queue runs.
+VideoBot is a Python/PySide6 desktop app and headless CLI built around yt-dlp, Playwright and FFmpeg. Version 2.4 adds direct downloads from inspected results. VideoBot focuses on Apple silicon Macs: reliable queue selection, verified recovery/import, portable collections, reviewed transcripts, saved excerpts, indexed phrase search and optional background queue runs.
 
 > **Maintained platform: macOS on Apple silicon only.** Windows/Linux packages in older releases are historical and are no longer maintained. See the [2.3 guide](docs/MAC-2.3.md) for capabilities, workflows and limitations.
 
@@ -33,7 +33,7 @@ Published versions appear on [GitHub Releases](https://github.com/ShadowfetchStu
 
 | System | Package | Installation |
 |---|---|---|
-| macOS Apple silicon | `VideoBot-2.3.0-macOS-arm64.dmg` | Copy VideoBot to Applications. |
+| macOS Apple silicon | `VideoBot-2.4.0-macOS-arm64.dmg` | Copy VideoBot to Applications. |
 
 Workflow artifacts are development builds; a published release is separately identified by its version tag and release notes. Packages bundle Python, Qt, the local speech engine and headless Chromium, but still require FFmpeg/ffprobe and a supported JavaScript runtime as described below. The Mac application is ad-hoc signed, not Developer ID signed or notarized; verify provenance and checksums before choosing whether to run them. Intel macOS, Windows and Linux are not maintained targets.
 
@@ -70,8 +70,8 @@ For reproducible development, see [development and packaging](docs/DEVELOPMENT.m
 
 1. Paste one URL per line and click **Inspect URLs**. Discovery does not download the full videos.
 2. Review the candidate list and select the items you want. Playlist entries may not have format/size metadata until extraction; unknown values are shown honestly.
-3. Choose destination/output options and click **Queue selected videos**.
-4. Open **Queue**, then **Run queue** or **Run selected**. Search, priority and scheduling are available here.
+3. Choose destination/output options and click **Download selected** to start just the checked, due jobs. Choose **Queue for later** to save them without starting a transfer.
+4. For deferred downloads, open **Queue**, then **Run queue** or **Run selected**. Search, priority and scheduling are available here.
 5. Use **Stop / pause** to end the current run. Select interrupted jobs and **Retry selected** to requeue them; already queued jobs remain queued.
 6. Open **Library** to play media, open folders, verify checksums or export JSON/CSV source credits.
 

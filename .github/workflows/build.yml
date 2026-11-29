@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: 'Source tag or commit to package (for example v2.3.0)'
+        description: 'Source tag or commit to package (for example v2.4.0)'
         required: true
         default: main
         type: string
@@ -49,7 +49,7 @@ jobs:
       - name: Exercise packaged playback, downloads, clipping and local transcription
         run: python scripts/package_smoke.py
       - name: macOS disk image
-        run: hdiutil create -volname VideoBot -srcfolder dist/VideoBot.app -ov -format UDZO dist/VideoBot-2.3.0-macOS-arm64.dmg
+        run: hdiutil create -volname VideoBot -srcfolder dist/VideoBot.app -ov -format UDZO dist/VideoBot-2.4.0-macOS-arm64.dmg
       - name: Checksums
         shell: python
         run: |

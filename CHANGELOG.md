@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0 — Mac download workflow
+
+- Start checked downloads directly from inspection or queue them for later. Scheduled items keep their start times.
+- Show a live checked count, reveal failed-link review when needed and clear stale queue filters when adding items.
+- Clear old preview details on inspection and keep submission disabled until the active worker finishes.
+
 ## 2.3.0 — Apple silicon research workspace
 
 - Maintain macOS Apple silicon only; archive earlier platform guidance without deleting old releases.
