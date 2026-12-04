@@ -10,36 +10,27 @@ from pathlib import Path
 
 from .library import verify
 from .models import Candidate, Options
+from .runtime import walk_manifests
 from .storage import output_identity
+
+
+def _read_safe_json(path: Path, max_bytes: int, error: str):
+    if path.is_symlink() or path.stat().st_size > max_bytes:
+        raise ValueError(error)
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def import_bundles(store, root, cancel, emit):
     root = Path(root).expanduser().resolve(strict=True)
     results = []
-    import os
-
-    for count, (directory, dirs, files) in enumerate(os.walk(root, followlinks=False)):
-        cancel.check()
-        if count >= 20000:
-            raise ValueError("Import exceeds 20,000 folders. Choose a narrower root.")
-        dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
-        if len(Path(directory).relative_to(root).parts) >= 8:
-            dirs[:] = []
-        if "manifest.json" not in files:
-            continue
-        folder = Path(directory)
-        registered = False
-        jid = None
+    for folder in walk_manifests(root, cancel):
+        registered, jid = False, None
         try:
-            path = folder / "manifest.json"
-            if path.is_symlink() or path.stat().st_size > 10 * 1024**2:
-                raise ValueError("Unsafe or oversized manifest")
-            manifest = json.loads(path.read_text())
+            manifest = _read_safe_json(folder / "manifest.json", 10 * 1024**2, "Unsafe or oversized manifest")
             jid = manifest["job_id"]
             if not isinstance(jid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", jid):
                 raise ValueError("Invalid job ID")
-            options = Options(**manifest["options"])
-            options.validate()
+            options = Options(**manifest["options"]).validate()
             candidate = Candidate(
                 manifest.get("source_url") or "https://example.invalid/import/" + jid,
                 title=manifest.get("title", "Imported media"),
@@ -51,10 +42,7 @@ def import_bundles(store, root, cancel, emit):
             excerpts = None
             notes = folder / "research-notes.json"
             if notes.exists():
-                if notes.is_symlink() or notes.stat().st_size >= 1024**2:
-                    raise ValueError("Unsafe or oversized research notes")
-                data = json.loads(notes.read_text())
-                excerpts = data.get("excerpts", [])
+                excerpts = _read_safe_json(notes, 1024**2 - 1, "Unsafe or oversized research notes").get("excerpts", [])
                 if not isinstance(excerpts, list) or len(excerpts) > 1000:
                     raise ValueError("Invalid imported excerpts")
                 for excerpt in excerpts:
@@ -67,19 +55,12 @@ def import_bundles(store, root, cancel, emit):
             transcript = None
             pointer = folder / "active-transcript.json"
             if pointer.exists():
-                if pointer.is_symlink() or pointer.stat().st_size > 4096:
-                    raise ValueError("Unsafe transcript pointer")
-                active = json.loads(pointer.read_text())
-                name = active["folder"]
-                if not isinstance(name, str) or Path(name).name != name:
+                name = _read_safe_json(pointer, 4096, "Unsafe transcript pointer")["folder"]
+                if not isinstance(name, str) or Path(name).name != name or (folder / name).is_symlink():
                     raise ValueError("Invalid active transcript folder")
-                sidecar = folder / name
-                if sidecar.is_symlink():
-                    raise ValueError("Invalid active transcript folder")
-                data_path = sidecar / "transcript.json"
-                if data_path.is_symlink() or data_path.stat().st_size > 32 * 1024**2:
-                    raise ValueError("Unsafe or oversized transcript")
-                transcript = json.loads(data_path.read_text())
+                transcript = _read_safe_json(
+                    folder / name / "transcript.json", 32 * 1024**2, "Unsafe or oversized transcript"
+                )
                 if transcript["job_id"] != jid or transcript["media_sha256"] not in {
                     item["sha256"] for item in manifest["files"]
                 }:

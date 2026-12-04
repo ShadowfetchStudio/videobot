@@ -44,15 +44,14 @@ class StableTable(QWidget):
         self._list.setSpacing(4)
         self.scroll.setWidget(content)
         layout.addWidget(self.scroll, 1)
-        footer = QHBoxLayout()
         self.previous = QPushButton("Previous 100")
         self.previous.clicked.connect(lambda: self._change_page(-1))
         self.next = QPushButton("Next 100")
         self.next.clicked.connect(lambda: self._change_page(1))
         self.page_label = QLabel()
-        footer.addWidget(self.previous)
-        footer.addWidget(self.page_label, 1)
-        footer.addWidget(self.next)
+        footer = QHBoxLayout()
+        for w, s in ((self.previous, 0), (self.page_label, 1), (self.next, 0)):
+            footer.addWidget(w, s)
         layout.addLayout(footer)
         self._render()
 
@@ -173,16 +172,15 @@ class StableTable(QWidget):
 
     def eventFilter(self, target, event):
         row = self._page * self.PAGE_SIZE + int(target.property("slot") or 0)
-        if row < self.rowCount() and event.type() == QEvent.Type.MouseButtonRelease:
-            if event.button() == Qt.MouseButton.LeftButton:
+        if row < self.rowCount():
+            if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
                 if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
-                    selected = self._selection.isRowSelected(row)
-                    self._toggle(row - self._page * self.PAGE_SIZE, not selected)
+                    self._toggle(row - self._page * self.PAGE_SIZE, not self._selection.isRowSelected(row))
                 else:
                     self.selectRow(row)
                 return True
-        if row < self.rowCount() and event.type() == QEvent.Type.MouseButtonDblClick:
-            self.selectRow(row)
-            self.doubleClicked.emit(self._model.index(row, 0))
-            return True
+            if event.type() == QEvent.Type.MouseButtonDblClick:
+                self.selectRow(row)
+                self.doubleClicked.emit(self._model.index(row, 0))
+                return True
         return super().eventFilter(target, event)

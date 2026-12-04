@@ -1,5 +1,6 @@
 """Native extractor enumeration, followed by bounded same-origin browser discovery."""
 
+from functools import lru_cache
 import re
 from urllib.parse import urljoin, urlsplit
 
@@ -8,30 +9,10 @@ from yt_dlp.extractor import gen_extractor_classes
 
 from .downloader import common_options
 from .models import Candidate, normalize_url
-from .runtime import Cancelled, redact
+from .runtime import Cancelled, playwright_cookies, redact
 
-MEDIA_EXTENSIONS = (
-    ".mp4",
-    ".webm",
-    ".mkv",
-    ".mov",
-    ".avi",
-    ".flv",
-    ".m4v",
-    ".ogv",
-    ".3gp",
-    ".wmv",
-    ".mpeg",
-    ".mpg",
-    ".mp3",
-    ".m4a",
-    ".wav",
-    ".ogg",
-    ".flac",
-    ".aac",
-    ".opus",
-    ".aiff",
-    ".aif",
+MEDIA_EXTENSIONS = tuple(
+    ".mp4 .webm .mkv .mov .avi .flv .m4v .ogv .3gp .wmv .mpeg .mpg .mp3 .m4a .wav .ogg .flac .aac .opus .aiff .aif".split()
 )
 MANIFEST_EXTENSIONS = (".m3u8", ".mpd")
 
@@ -81,8 +62,14 @@ def origin_key(url):
     return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
 
 
+@lru_cache(maxsize=1)
+def _native_extractors():
+    return tuple(cls for cls in gen_extractor_classes() if cls.IE_NAME != "generic")
+
+
+@lru_cache(maxsize=512)
 def is_native(url):
-    return any(cls.IE_NAME != "generic" and cls.suitable(url) for cls in gen_extractor_classes())
+    return any(cls.suitable(url) for cls in _native_extractors())
 
 
 def candidate_from_info(info, fallback):
@@ -163,16 +150,14 @@ class Discovery:
         self.emit("discovery_error", **error)
 
     def _native(self, url):
-        opts = common_options(self.options, self.emit, self.cancel)
-        opts.update(
-            {
-                "extract_flat": "in_playlist",
-                "lazy_playlist": True,
-                "playlistend": self.options.max_items - len(self.items),
-                "noplaylist": False,
-                "skip_download": True,
-            }
-        )
+        opts = {
+            **common_options(self.options, self.emit, self.cancel),
+            "extract_flat": "in_playlist",
+            "lazy_playlist": True,
+            "playlistend": self.options.max_items - len(self.items),
+            "noplaylist": False,
+            "skip_download": True,
+        }
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
 
@@ -197,26 +182,8 @@ class Discovery:
             browser = pw.chromium.launch(headless=True)
             try:
                 ctx = browser.new_context()
-                if self.options.cookie_file or self.options.cookie_browser:
-                    from yt_dlp.cookies import load_cookies
-
-                    jar = load_cookies(
-                        self.options.cookie_file or None,
-                        (self.options.cookie_browser,) if self.options.cookie_browser else None,
-                        None,
-                    )
-                    cookies = []
-                    for cookie in jar:
-                        data = {
-                            "name": cookie.name,
-                            "value": cookie.value,
-                            "domain": cookie.domain,
-                            "path": cookie.path or "/",
-                            "secure": cookie.secure,
-                        }
-                        if cookie.expires and cookie.expires > 0:
-                            data["expires"] = cookie.expires
-                        cookies.append(data)
+                cookies = playwright_cookies(self.options)
+                if cookies:
                     ctx.add_cookies(cookies)
                 page = ctx.new_page()
                 page.set_default_timeout(3000)
@@ -240,14 +207,9 @@ class Discovery:
                         if response and response.status >= 400:
                             raise RuntimeError(f"Listing returned HTTP {response.status}")
                         if origin_key(page.url) != origin:
-                            self.emit(
-                                "log",
-                                level="warning",
-                                message="Skipped navigation redirect outside the collection domain.",
-                            )
+                            self.emit("log", level="warning", message="Skipped redirect outside the collection domain.")
                             continue
-                        previous = None
-                        stable = 0
+                        previous, stable = None, 0
                         # Bounded adaptive scroll; completion depends on stable discoveries, not a six-scroll assumption.
                         for _ in range(30):
                             self.cancel.check()
@@ -261,9 +223,8 @@ class Discovery:
                             self.cancel.wait(0.4)
                         else:
                             self.emit(
-                                "log", level="warning", message="Scroll budget reached; this page may have more items."
+                                "log", level="warning", message="Scroll budget reached; page may have more items."
                             )
-                        button_rounds = 0
                         while True:
                             self.cancel.check()
                             data = page.evaluate(SCAN)
@@ -292,11 +253,7 @@ class Discovery:
                             button.click()
                             self.cancel.wait(0.7)
                             if origin_key(page.url) != origin:
-                                self.emit(
-                                    "log",
-                                    level="warning",
-                                    message="Stopped a pagination redirect outside the collection domain.",
-                                )
+                                self.emit("log", level="warning", message="Stopped pagination redirect outside domain.")
                                 break
                             if normalize_url(page.url) != current:
                                 target = normalize_url(page.url)
@@ -305,25 +262,16 @@ class Discovery:
                                 visited.add(target)
                                 current = target
                             updated = page.evaluate(SCAN)
-                            after = (tuple(updated["media"]), tuple(i["url"] for i in updated["items"]))
-                            if before == after:
-                                self.emit(
-                                    "log", level="warning", message="Pagination button produced no new items; stopped."
-                                )
+                            if before == (tuple(updated["media"]), tuple(i["url"] for i in updated["items"])):
+                                self.emit("log", level="warning", message="Pagination button produced no new items.")
                                 break
                             pages += 1
-                            button_rounds += 1
-                        self.cookies = ctx.cookies()
                     except Cancelled:
                         raise
                     except Exception as exc:
                         self.failure(current, exc)
 
                 if pending or pages >= self.options.max_pages:
-                    self.emit(
-                        "log",
-                        level="warning",
-                        message="Page budget reached or items remain; discovery may be incomplete.",
-                    )
+                    self.emit("log", level="warning", message="Page budget reached; discovery may be incomplete.")
             finally:
                 browser.close()

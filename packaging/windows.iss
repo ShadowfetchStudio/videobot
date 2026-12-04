@@ -1,3 +1,5 @@
+; HISTORICAL / UNMAINTAINED: Linux and Windows versions will no longer be updated going forward.
+; VideoBot is maintained for macOS on Apple silicon (arm64) only.
 #define AppVersion GetEnv('VIDEOBOT_VERSION')
 [Setup]
 AppName=VideoBot

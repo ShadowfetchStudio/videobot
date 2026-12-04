@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.6.0 — Performance, Security & Codebase Consolidation (macOS Apple silicon only)
+
+> **Platform policy:** Linux and Windows versions will no longer be updated going forward. All active development, CI, and packaged releases target **macOS on Apple silicon (arm64) only**.
+
+- **Performance & Responsiveness:**
+  - Cached native extractor lists and `is_native()` lookups, added `PRAGMA user_version` schema fast-path and `jobs_fingerprint()` change detection in SQLite, cached tool readiness probes, added an LRU thumbnail cache, tracked checked preview rows in O(1), and batched queue updates with `executemany`.
+- **UI & Theme Polish:**
+  - Modernized Dark and Light themes with explicit high-contrast styling and native Light palette alignment, improved quick-workflow preset switching, and live Queue/Library tab counters.
+- **Security & Hardening:**
+  - Enforced strict protocol whitelisting across FFmpeg/ffprobe invocations, symlink and size-bounded manifest/notes/transcript loading, strict job-ID validation, and session-only credential isolation.
+- **Structural Code Consolidation (>5% LOC Reduction):**
+  - Consolidated duplicated subprocess JSONL runners (`run_task_subprocess`), Playwright cookie loading (`playwright_cookies`), bounded manifest walking (`walk_manifests`), shared H.264/FFmpeg helpers, CLI output argument builders, and desktop form/dialog/palette builders — cutting over 5% of total Python LOC (`videobot/*.py`) with zero feature loss.
+  - Updated the macOS packaging workflow to derive the DMG version dynamically from `videobot.__version__` and generate macOS-only `.dmg` checksums.
+
 ## 2.5.0 — Workflow Studio UI & Stack Pipeline
 
 - **Streamlined Workflow Studio UI (zero capabilities removed):**

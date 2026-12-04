@@ -4,7 +4,7 @@
 
 VideoBot is a Python/PySide6 desktop app and headless CLI built around yt-dlp, Playwright and FFmpeg. Version 2.5 introduces a streamlined Workflow Studio UI (inline preset/folder bar, one-step **Quick Download**, clipboard paste, and Library **Copy path / Copy JSON** handoff) plus the composable `videobot pipeline` and `videobot profiles` CLI commands for effortless integration into shell scripts, automations, and AI agent stacks — without giving up any inspection, queueing, clipping, transcription, or recovery capabilities.
 
-> **Maintained platform: macOS on Apple silicon only.** Windows/Linux packages in older releases are historical and are no longer maintained. See the [2.3 guide](docs/MAC-2.3.md) for capabilities, workflows and limitations.
+> **Maintained platform: macOS on Apple silicon only.** Linux and Windows versions will no longer be updated going forward — earlier Windows/Linux packages remain available in historical releases only. See the [Apple silicon guide](docs/MAC-2.3.md) for capabilities, workflows and limitations.
 
 ![VideoBot desktop preview with example fixture](docs/images/desktop.png)
 
@@ -33,9 +33,9 @@ Published versions appear on [GitHub Releases](https://github.com/ShadowfetchStu
 
 | System | Package | Installation |
 |---|---|---|
-| macOS Apple silicon | `VideoBot-2.5.0-macOS-arm64.dmg` | Copy VideoBot to Applications. |
+| macOS Apple silicon | `VideoBot-2.6.0-macOS-arm64.dmg` | Copy VideoBot to Applications. |
 
-Workflow artifacts are development builds; a published release is separately identified by its version tag and release notes. Packages bundle Python, Qt, the local speech engine and headless Chromium, but still require FFmpeg/ffprobe and a supported JavaScript runtime as described below. The Mac application is ad-hoc signed, not Developer ID signed or notarized; verify provenance and checksums before choosing whether to run them. Intel macOS, Windows and Linux are not maintained targets.
+Workflow artifacts are development builds; a published release is separately identified by its version tag and release notes. Packages bundle Python, Qt, the local speech engine and headless Chromium, but still require FFmpeg/ffprobe and a supported JavaScript runtime as described below. The Mac application is ad-hoc signed, not Developer ID signed or notarized; verify provenance and checksums before choosing whether to run them. **Linux and Windows versions will no longer be updated going forward (macOS Apple silicon only)**; Intel macOS is also not a maintained target.
 
 ## Install from source
 

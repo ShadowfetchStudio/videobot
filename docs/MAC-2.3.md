@@ -1,6 +1,6 @@
 # VideoBot 2.3 — Apple silicon workspace
 
-VideoBot now maintains **macOS on Apple silicon only**. Windows/Linux releases remain historical downloads; they are not updated or tested for 2.3. Intel Macs are not a supported target. The application is ad-hoc signed, not Developer ID signed or Apple notarized.
+VideoBot maintains **macOS on Apple silicon only**. **Linux and Windows versions will no longer be updated going forward**; earlier Windows/Linux releases remain historical downloads only. Intel Macs are not a supported target. The application is ad-hoc signed, not Developer ID signed or Apple notarized.
 
 ## Reliable queue and discovery
 

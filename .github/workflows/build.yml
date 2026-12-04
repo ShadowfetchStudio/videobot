@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: 'Source tag or commit to package (for example v2.4.0)'
+        description: 'Source tag or commit to package (for example v2.6.0)'
         required: true
         default: main
         type: string
@@ -49,13 +49,16 @@ jobs:
       - name: Exercise packaged playback, downloads, clipping and local transcription
         run: python scripts/package_smoke.py
       - name: macOS disk image
-        run: hdiutil create -volname VideoBot -srcfolder dist/VideoBot.app -ov -format UDZO dist/VideoBot-2.4.0-macOS-arm64.dmg
+        shell: bash
+        run: |
+          VERSION="$(python -c 'from videobot import __version__; print(__version__)')"
+          hdiutil create -volname VideoBot -srcfolder dist/VideoBot.app -ov -format UDZO "dist/VideoBot-${VERSION}-macOS-arm64.dmg"
       - name: Checksums
         shell: python
         run: |
           import hashlib,pathlib
           root=pathlib.Path('dist')
-          files=[p for p in root.iterdir() if p.suffix in ('.exe','.dmg','.gz')]
+          files=sorted(p for p in root.iterdir() if p.suffix == '.dmg')
           (root/'SHA256SUMS.txt').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in files))
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -115,9 +115,12 @@ class Logger:
 def diagnostics():
     from . import __version__
 
-    result = {"version": __version__, "python": sys.version.split()[0], "tools": {}, "packages": {}}
-    for name in ("ffmpeg", "ffprobe", "deno", "node"):
-        result["tools"][name] = shutil.which(name)
+    result = {
+        "version": __version__,
+        "python": sys.version.split()[0],
+        "tools": {n: shutil.which(n) for n in ("ffmpeg", "ffprobe", "deno", "node")},
+        "packages": {},
+    }
     for name in ("yt-dlp", "yt-dlp-ejs", "playwright", "PySide6-Essentials"):
         try:
             result["packages"][name] = importlib.metadata.version(name)
@@ -167,23 +170,19 @@ def media_probe(path, cancel, audio_only=False):
     if not shutil.which("ffprobe"):
         raise RuntimeError("ffprobe is missing. Install FFmpeg and run Diagnostics.")
     # Probe formats/streams only, not untrusted embedded URLs or playlists.
-    data = json.loads(
-        run_checked(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe,crypto",
-                "-show_format",
-                "-show_streams",
-                "-of",
-                "json",
-                str(path),
-            ],
-            cancel,
-        )
-    )
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe,crypto",
+        "-show_format",
+        "-show_streams",
+        "-of",
+        "json",
+        str(path),
+    ]
+    data = json.loads(run_checked(cmd, cancel))
     types = {s.get("codec_type") for s in data.get("streams", [])}
     if "audio" not in types if audio_only else "video" not in types:
         raise ValueError("The downloaded file does not contain the requested media stream.")
@@ -203,7 +202,6 @@ def media_probe(path, cancel, audio_only=False):
 
 def terminate_process_tree(process):
     """Terminate a managed process and descendants, including detached children."""
-    import os
     import signal
     import psutil
 
@@ -233,18 +231,150 @@ def terminate_process_tree(process):
 
 
 def configure_audio_backend():
-    """Avoid Qt's PipeWire probe on minimal Linux hosts without a running service.
-
-    Qt 6.12 can crash in its probe when libpipewire is installed but client.conf
-    is absent. PulseAudio's backend safely handles an unavailable audio server.
-    Keep the user's explicit backend selection and active PipeWire sessions.
-    """
-    import os
-    import sys
-
+    """Avoid Qt's PipeWire probe on minimal Linux hosts without a running service."""
     if sys.platform != "linux" or os.environ.get("QT_AUDIO_BACKEND"):
         return
     runtime = os.environ.get("PIPEWIRE_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    remote = os.environ.get("PIPEWIRE_REMOTE", "pipewire-0")
-    if not (Path(runtime) / remote).exists():
+    if not (Path(runtime) / os.environ.get("PIPEWIRE_REMOTE", "pipewire-0")).exists():
         os.environ["QT_AUDIO_BACKEND"] = "pulseaudio"
+
+
+def sha256_file(path: Path, cancel=None) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            if cancel is not None:
+                cancel.check()
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def dir_bytes(root: Path) -> int:
+    total = 0
+    stack = [str(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+H264_ARGS = ["-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-c:a", "aac"]
+
+
+def ffmpeg_base(overwrite=True) -> list[str]:
+    return [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-nostdin",
+        "-y" if overwrite else "-n",
+        "-protocol_whitelist",
+        "file,pipe,crypto",
+    ]
+
+
+def walk_manifests(root: Path, cancel, *, strict_depth=False):
+    for count, (directory, dirs, files) in enumerate(os.walk(root, followlinks=False), 1):
+        cancel.check()
+        if count > 20000:
+            raise ValueError("Search exceeded 20,000 folders. Choose a narrower parent folder.")
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()]
+        if len(Path(directory).relative_to(root).parts) >= 8:
+            if strict_depth and dirs:
+                raise ValueError("Search exceeded eight folder levels. Choose a narrower parent folder.")
+            dirs[:] = []
+        if "manifest.json" in files:
+            yield Path(directory)
+
+
+def load_cookie_jar(options):
+    if not (options.cookie_file or options.cookie_browser):
+        return None
+    from yt_dlp.cookies import load_cookies
+
+    browser = (options.cookie_browser,) if options.cookie_browser else None
+    return load_cookies(options.cookie_file or None, browser, None)
+
+
+def playwright_cookies(source):
+    jar = load_cookie_jar(source) if hasattr(source, "cookie_file") else source
+    if not jar:
+        return []
+    return [
+        {
+            "name": c.name,
+            "value": c.value,
+            "domain": c.domain,
+            "path": c.path or "/",
+            "secure": c.secure,
+            **({"expires": c.expires} if getattr(c, "expires", None) and c.expires > 0 else {}),
+        }
+        for c in jar
+    ]
+
+
+def run_task_subprocess(request, on_event, on_tick=None, *, prefix="videobot-", env=None, before_spawn=None):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
+        root = Path(temporary)
+        req_path, log = root / "request.json", root / "events.jsonl"
+        payload = {**request, "event_path": str(log)}
+        payload.setdefault("cancel_path", str(root / "cancel"))
+        req_path.write_text(json.dumps(payload), encoding="utf-8")
+        req_path.chmod(0o600)
+        command = (
+            [sys.executable, "--worker-task", str(req_path)]
+            if getattr(sys, "frozen", False)
+            else [sys.executable, "-m", "videobot.cli", "_task", str(req_path)]
+        )
+        kwargs = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        )
+        process = None
+        try:
+            with (
+                log.open("w", encoding="utf-8") as output,
+                log.open("r", encoding="utf-8", errors="replace") as incoming,
+            ):
+                if before_spawn and before_spawn():
+                    return None
+                process = subprocess.Popen(command, stdout=output, stderr=output, env=env, **kwargs)
+                buffer = ""
+                while True:
+                    if on_tick:
+                        on_tick(process, Path(payload["cancel_path"]))
+                    chunk = incoming.read()
+                    if chunk:
+                        buffer += chunk
+                        lines = buffer.split("\n")
+                        buffer = lines.pop()
+                        for line in lines:
+                            try:
+                                event = json.loads(line)
+                            except json.JSONDecodeError:
+                                if line.strip():
+                                    on_event({"type": "log", "message": redact(line)})
+                                continue
+                            if isinstance(event, dict) and "type" in event:
+                                on_event(event)
+                    if process.poll() is not None and not chunk:
+                        break
+                    time.sleep(0.05)
+                return process.returncode
+        finally:
+            if process and process.poll() is None:
+                terminate_process_tree(process)

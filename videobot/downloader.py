@@ -1,14 +1,10 @@
 """Download into job-owned staging; validate before publishing a complete bundle."""
 
-import hashlib
 import json
 import os
 import re
 import shutil
 import time
-import subprocess
-import sys
-import tempfile
 from dataclasses import asdict
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
@@ -20,7 +16,21 @@ import yt_dlp
 from yt_dlp.utils import download_range_func
 
 from .models import Candidate, Options
-from .runtime import Logger, media_probe, redact, run_checked, terminate_process_tree
+from .runtime import (
+    H264_ARGS,
+    Logger,
+    dir_bytes,
+    ffmpeg_base,
+    load_cookie_jar,
+    media_probe,
+    playwright_cookies,
+    redact,
+    run_checked,
+    run_task_subprocess,
+    sha256_file,
+)
+
+_RESERVED_NAMES = set("CON PRN AUX NUL".split()) | {f"{p}{i}" for p in ("COM", "LPT") for i in range(10)}
 
 
 def format_selector(options):
@@ -113,39 +123,34 @@ class Downloader:
         height = max((s.get("height", 0) for s in probe["streams"]), default=0)
         if not self.options.audio_only and self.options.quality.isdigit() and height > int(self.options.quality):
             raise ValueError(f"Video is {height}p, above the {self.options.quality}p ceiling. Choose another quality.")
-        media = self._transform(media, work)
+        transformed = self._transform(media, work)
+        media_changed = transformed != media
+        media = transformed
         if candidate.direct and self.options.embed_metadata and candidate.title:
             tagged = work / ("tagged" + media.suffix)
-            run_checked(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-y",
-                    "-i",
-                    str(media),
-                    "-map",
-                    "0",
-                    "-c",
-                    "copy",
-                    "-metadata",
-                    "title=" + candidate.title,
-                    str(tagged),
-                ],
-                self.cancel,
-                timeout=3600,
-                guard=lambda: self.budget(work, sum(p.stat().st_size for p in work.rglob("*") if p.is_file())),
-            )
-            media = tagged
+            cmd = [
+                *ffmpeg_base(),
+                "-i",
+                str(media),
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-metadata",
+                "title=" + candidate.title.replace("\x00", ""),
+                str(tagged),
+            ]
+            run_checked(cmd, self.cancel, timeout=3600, guard=lambda: self.budget(work, dir_bytes(work)))
+            media, media_changed = tagged, True
         if candidate.direct and (self.options.subtitles or self.options.thumbnail):
             self.emit(
                 "log",
                 level="warning",
                 message="Direct media has no subtitle/thumbnail catalog; those sidecars are unavailable.",
             )
-        probe = media_probe(media, self.cancel, audio_only=self.options.audio_only)
-        self.budget(root, sum(p.stat().st_size for p in work.iterdir() if p.is_file()))
+        if media_changed:
+            probe = media_probe(media, self.cancel, audio_only=self.options.audio_only)
+        self.budget(root, dir_bytes(work))
         ready = stage / "ready"
         if ready.exists():
             # This directory belongs exclusively to this job, never to a pre-existing user file.
@@ -153,14 +158,7 @@ class Downloader:
         ready.mkdir()
         title = info.get("title") or candidate.title or "media"
         safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title).strip(" .")[:100] or "media"
-        if safe_title.split(".")[0].upper() in {
-            "CON",
-            "PRN",
-            "AUX",
-            "NUL",
-            *(f"COM{i}" for i in range(10)),
-            *(f"LPT{i}" for i in range(10)),
-        }:
+        if safe_title.split(".")[0].upper() in _RESERVED_NAMES:
             safe_title = "media-" + safe_title
         published_name = safe_title + media.suffix
         # Hard links avoid doubling large validated files on the same filesystem.
@@ -176,9 +174,9 @@ class Downloader:
         for path in work.iterdir():
             if path.is_file() and path.suffix.lower() in sidecar_extensions:
                 shutil.copy2(path, ready / path.name)
-        files = []
-        for path in ready.iterdir():
-            files.append({"name": path.name, "bytes": path.stat().st_size, "sha256": self._hash(path)})
+        files = [
+            {"name": p.name, "bytes": p.stat().st_size, "sha256": sha256_file(p, self.cancel)} for p in ready.iterdir()
+        ]
         source_url = redact(candidate.url)
         extractor = info.get("extractor_key") or candidate.extractor
         media_id = info.get("id") or candidate.media_id
@@ -212,104 +210,50 @@ class Downloader:
         self.emit("progress", job_id=job_id, percent=100, phase="completed")
         return str(final)
 
-    def _hash(self, path):
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                self.cancel.check()
-                digest.update(block)
-        return digest.hexdigest()
-
     def _verify_bundle(self, root, manifest):
         files = manifest.get("files", [])
-        if not files:
-            return False
-        for item in files:
-            path = root / item["name"]
-            if path.parent != root or not path.is_file() or self._hash(path) != item["sha256"]:
-                return False
-        return True
+        return bool(files) and all(
+            (p := root / item["name"]).parent == root and p.is_file() and sha256_file(p, self.cancel) == item["sha256"]
+            for item in files
+        )
 
     def _ytdlp(self, candidate, work):
         # Supervise extraction, fragment downloads and FFmpeg postprocessing alike.
-        # This also makes headless CLI jobs cancellable and continuously enforces
-        # disk budgets while third-party code is blocked inside a subprocess.
-        with tempfile.TemporaryDirectory(prefix="videobot-transfer-") as temporary:
-            root = Path(temporary)
-            request = root / "request.json"
-            events = root / "events.jsonl"
-            data = {
-                "action": "download",
-                "candidate": candidate.to_dict(),
-                "options": asdict(self.options),
-                "work": str(work),
-                "event_path": str(events),
-            }
-            if self.cancel.path:
-                data["cancel_path"] = str(self.cancel.path)
-            request.write_text(json.dumps(data), encoding="utf-8")
-            request.chmod(0o600)
-            command = [sys.executable, "-m", "videobot.cli", "_task", str(request)]
-            if getattr(sys, "frozen", False):
-                command = [sys.executable, "--worker-task", str(request)]
-            kwargs = (
-                {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-                if os.name == "nt"
-                else {"start_new_session": True}
-            )
-            with (
-                events.open("w", encoding="utf-8") as output,
-                events.open("r", encoding="utf-8", errors="replace") as incoming,
-            ):
-                process = subprocess.Popen(command, stdout=output, stderr=output, **kwargs)
-                result = None
-                error = None
-                buffer = ""
-                try:
-                    while True:
-                        self.cancel.check()
-                        used = 0
-                        for p in work.rglob("*"):
-                            try:
-                                if p.is_file():
-                                    used += p.stat().st_size
-                            except FileNotFoundError:
-                                continue
-                        self.budget(work, used)
-                        chunk = incoming.read()
-                        buffer += chunk
-                        lines = buffer.split("\n")
-                        buffer = lines.pop()
-                        for line in lines:
-                            try:
-                                event = json.loads(line)
-                            except json.JSONDecodeError:
-                                if line.strip():
-                                    self.emit("log", message=redact(line))
-                                continue
-                            if not isinstance(event, dict):
-                                continue
-                            kind = event.pop("type", "log")
-                            if kind == "transfer_complete":
-                                result = event
-                            elif kind == "error":
-                                error = event.get("message", "Transfer failed")
-                            else:
-                                self.emit(kind, **event)
-                        if process.poll() is not None and not chunk:
-                            break
-                        self.cancel.wait(0.05)
-                    if process.returncode or not result:
-                        raise RuntimeError(
-                            error or f"Transfer process exited without an output (status {process.returncode})."
-                        )
-                    media = Path(result["path"]).resolve()
-                    if not media.is_relative_to(work.resolve()) or not media.is_file():
-                        raise ValueError("Transfer returned an invalid output path.")
-                    return media, result["info"]
-                finally:
-                    if process.poll() is None:
-                        terminate_process_tree(process)
+        data = {
+            "action": "download",
+            "candidate": candidate.to_dict(),
+            "options": asdict(self.options),
+            "work": str(work),
+        }
+        if self.cancel.path:
+            data["cancel_path"] = str(self.cancel.path)
+        result, error, last_budget = None, None, 0.0
+
+        def on_event(event):
+            nonlocal result, error
+            kind = event.pop("type", "log")
+            if kind == "transfer_complete":
+                result = event
+            elif kind == "error":
+                error = event.get("message", "Transfer failed")
+            else:
+                self.emit(kind, **event)
+
+        def on_tick(_proc, _cancel):
+            nonlocal last_budget
+            self.cancel.check()
+            now = time.monotonic()
+            if now - last_budget >= 0.5:
+                self.budget(work, dir_bytes(work))
+                last_budget = now
+
+        returncode = run_task_subprocess(data, on_event, on_tick=on_tick, prefix="videobot-transfer-")
+        if returncode or not result:
+            raise RuntimeError(error or f"Transfer process exited without an output (status {returncode}).")
+        media = Path(result["path"]).resolve()
+        if not media.is_relative_to(work.resolve()) or not media.is_file():
+            raise ValueError("Transfer returned an invalid output path.")
+        return media, result["info"]
 
     def _ytdlp_inline(self, candidate, work):
         paths = []
@@ -318,12 +262,11 @@ class Downloader:
 
         def progress(data):
             self.cancel.check()
-            total_disk = sum(p.stat().st_size for p in work.rglob("*") if p.is_file())
-            self.budget(work, total_disk)
             now = time.monotonic()
             if now - last[0] < 0.15 and data.get("status") != "finished":
                 return
             last[0] = now
+            self.budget(work, dir_bytes(work))
             total = data.get("total_bytes") or data.get("total_bytes_estimate")
             done = data.get("downloaded_bytes", 0)
             self.emit(
@@ -384,18 +327,13 @@ class Downloader:
     def _direct(self, candidate, work):
         # Direct requests share only explicitly chosen credentials, scoped by the cookie jar.
         partial = work / "direct.part"
-        final = work / "media.bin"
         session = requests.Session()
-        if self.options.cookie_file or self.options.cookie_browser:
-            from yt_dlp.cookies import load_cookies
-
-            browser = (self.options.cookie_browser,) if self.options.cookie_browser else None
-            jar = load_cookies(self.options.cookie_file or None, browser, None)
+        jar = load_cookie_jar(self.options)
+        if jar is not None:
             session.cookies.update(jar)
         headers = {"User-Agent": "VideoBot/2.0", "Accept-Encoding": "identity"}
         if candidate.referer:
-            # Reopen the containing page in this job to obtain fresh scoped session
-            # cookies; discovery and downloading may happen in different processes.
+            # Reopen the containing page in this job to obtain fresh scoped session cookies.
             from playwright.sync_api import sync_playwright
 
             with sync_playwright() as pw:
@@ -403,33 +341,17 @@ class Downloader:
                 try:
                     context = browser.new_context()
                     if session.cookies:
-                        context.add_cookies(
-                            [
-                                {
-                                    "name": c.name,
-                                    "value": c.value,
-                                    "domain": c.domain,
-                                    "path": c.path or "/",
-                                    "secure": c.secure,
-                                }
-                                for c in session.cookies
-                            ]
-                        )
+                        context.add_cookies(playwright_cookies(session.cookies))
                     page = context.new_page()
                     page.goto(candidate.referer, wait_until="domcontentloaded", timeout=15000)
                     self.cancel.check()
                     headers["User-Agent"] = page.evaluate("navigator.userAgent")
-                    for cookie in context.cookies():
+                    for c in context.cookies():
                         session.cookies.set(
-                            cookie["name"],
-                            cookie["value"],
-                            domain=cookie["domain"],
-                            path=cookie["path"],
-                            secure=cookie["secure"],
+                            c["name"], c["value"], domain=c["domain"], path=c["path"], secure=c["secure"]
                         )
                 finally:
                     browser.close()
-        if candidate.referer:
             headers["Referer"] = candidate.referer
         try:
             for attempt in range(self.options.retries + 1):
@@ -485,36 +407,27 @@ class Downloader:
                         if length and received != length:
                             raise requests.ConnectionError("Incomplete response body.")
                     probe = media_probe(partial, self.cancel, audio_only=self.options.audio_only)
-                    formats = probe.get("format", {}).get("format_name", "")
-                    ext = (
-                        "mov"
-                        if probe.get("format", {}).get("tags", {}).get("major_brand", "").strip() == "qt"
-                        else "m4a"
-                        if "mp4" in formats and not any(s.get("codec_type") == "video" for s in probe["streams"])
-                        else "mp4"
-                        if "mp4" in formats
-                        else "webm"
-                        if "webm" in formats and urlsplit(candidate.url).path.lower().endswith(".webm")
-                        else "mkv"
-                        if "matroska" in formats
-                        else "mov"
-                        if "mov" in formats
-                        else "media"
-                    )
-                    if ext == "media":
-                        aliases = {
-                            "wav": "wav",
-                            "mp3": "mp3",
-                            "flac": "flac",
-                            "ogg": "ogg",
-                            "avi": "avi",
-                            "mpeg": "mpeg",
-                            "mpegts": "ts",
-                            "flv": "flv",
-                            "asf": "wmv",
-                            "aac": "aac",
-                        }
-                        ext = next((aliases[name] for name in formats.split(",") if name in aliases), "mkv")
+                    fmt = probe.get("format", {})
+                    formats = fmt.get("format_name", "")
+                    has_video = any(s.get("codec_type") == "video" for s in probe["streams"])
+                    if fmt.get("tags", {}).get("major_brand", "").strip() == "qt":
+                        ext = "mov"
+                    elif "mp4" in formats:
+                        ext = "mp4" if has_video else "m4a"
+                    elif "webm" in formats and urlsplit(candidate.url).path.lower().endswith(".webm"):
+                        ext = "webm"
+                    elif "matroska" in formats:
+                        ext = "mkv"
+                    elif "mov" in formats:
+                        ext = "mov"
+                    else:
+                        aliases = dict(
+                            zip(
+                                "wav mp3 flac ogg avi mpeg mpegts flv asf aac".split(),
+                                "wav mp3 flac ogg avi mpeg ts flv wmv aac".split(),
+                            )
+                        )
+                        ext = next((aliases[n] for n in formats.split(",") if n in aliases), "mkv")
                     final = work / ("media." + ext)
                     os.replace(partial, final)  # job-owned staging only
                     return final
@@ -528,94 +441,42 @@ class Downloader:
             session.close()
 
     def _transform(self, media, work):
-        def guard():
-            self.budget(work, sum(p.stat().st_size for p in work.rglob("*") if p.is_file()))
-
+        guard = lambda: self.budget(work, dir_bytes(work))  # noqa: E731
         # yt-dlp already applies ranges; direct transfers need the same contract.
         if (self._direct_source or self.options.accurate_range) and self.options.segment_start is not None:
             precise = self.options.accurate_range
-            target = work / ("segment.mp4" if precise and not self.options.audio_only else "segment" + media.suffix)
-            codec = (
-                ["-vn", "-c:a", "pcm_s16le"]
-                if self.options.audio_only
-                else [
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-crf",
-                    "18",
-                    "-c:a",
-                    "aac",
-                ]
+            target = work / (
+                "segment.wav"
+                if precise and self.options.audio_only
+                else "segment.mp4"
+                if precise
+                else "segment" + media.suffix
             )
-            if precise and self.options.audio_only:
-                target = work / "segment.wav"
+            codec = ["-vn", "-c:a", "pcm_s16le"] if self.options.audio_only else H264_ARGS
             command = [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-nostdin",
-                "-y",
+                *ffmpeg_base(),
                 "-ss",
                 str(self.options.segment_start),
                 "-i",
                 str(media),
                 "-t",
                 str(self.options.segment_end - self.options.segment_start),
+                *(codec if precise else ["-map", "0", "-c", "copy"]),
+                str(target),
             ]
-            command += codec if precise else ["-map", "0", "-c", "copy"]
-            run_checked(command + [str(target)], self.cancel, timeout=7200, guard=guard)
+            run_checked(command, self.cancel, timeout=7200, guard=guard)
             media = target
         if self.options.audio_only and (media.suffix != "." + self.options.audio_format or self._direct_source):
             target = work / ("audio." + self.options.audio_format)
             codecs = {"mp3": "libmp3lame", "m4a": "aac", "flac": "flac", "wav": "pcm_s16le", "opus": "libopus"}
-            command = [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-nostdin",
-                "-y",
-                "-i",
-                str(media),
-                "-vn",
-                "-c:a",
-                codecs[self.options.audio_format],
-            ]
+            command = [*ffmpeg_base(), "-i", str(media), "-vn", "-c:a", codecs[self.options.audio_format]]
             if self.options.audio_format in ("mp3", "m4a", "opus"):
                 command += ["-b:a", f"{self.options.audio_bitrate}k"]
             run_checked(command + [str(target)], self.cancel, timeout=3600, guard=guard)
             return target
         if self.options.editing_compatible:
             target = work / "editing.mp4"
-            command = [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-nostdin",
-                "-y",
-                "-i",
-                str(media),
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "18",
-                "-c:a",
-                "aac",
-                "-movflags",
-                "+faststart",
-                str(target),
-            ]
+            command = [*ffmpeg_base(), "-i", str(media), *H264_ARGS, "-movflags", "+faststart", str(target)]
             self.emit("phase", phase="transcoding")
             run_checked(command, self.cancel, timeout=7200, guard=guard)
             return target
@@ -626,7 +487,7 @@ class Downloader:
         ):
             target = work / ("output." + self.options.container)
             run_checked(
-                ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(media), "-map", "0", "-c", "copy", str(target)],
+                [*ffmpeg_base(), "-i", str(media), "-map", "0", "-c", "copy", str(target)],
                 self.cancel,
                 timeout=3600,
                 guard=guard,

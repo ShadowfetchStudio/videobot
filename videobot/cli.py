@@ -18,170 +18,134 @@ def task(request):
     if request.get("event_path") and sys.stdout is None:
         sys.stdout = open(request["event_path"], "a", buffering=1, encoding="utf-8")
         sys.stderr = sys.stdout
-    cancel = Cancellation(request.get("cancel_path"))
+    cancel, action, r, db = Cancellation(request.get("cancel_path")), request["action"], request, request.get("db")
     try:
-        if request["action"] in ("import_bundles", "export_collection", "correct_transcript", "export_excerpts"):
-            from .recovery import import_bundles, export_collection
-            from .media_tools import completed, save_transcript, create_clip
+        if action in {
+            "import_bundles",
+            "export_collection",
+            "correct_transcript",
+            "export_excerpts",
+            "clip",
+            "transcribe",
+            "relink",
+        }:
+            from .media_tools import completed, create_clip, relink, save_transcript, transcribe
+            from .recovery import export_collection, import_bundles
 
-            store = Store(request.get("db"))
+            store = Store(db)
             try:
-                action = request["action"]
                 if action == "import_bundles":
-                    results = import_bundles(store, request["root"], cancel, emit_stdout)
-                    failed = sum(not r["ok"] for r in results)
+                    res = import_bundles(store, r["root"], cancel, emit_stdout)
+                    failed = sum(not x["ok"] for x in res)
                     emit_stdout(
-                        "result",
-                        status="partial" if failed else "completed",
-                        count=len(results) - failed,
-                        failed=failed,
+                        "result", status="partial" if failed else "completed", count=len(res) - failed, failed=failed
                     )
                 elif action == "export_collection":
-                    result = export_collection(store, request["ids"], request["destination"], cancel, emit_stdout)
-                    emit_stdout("result", status="completed", message="Collection saved: " + result)
+                    out = export_collection(store, r["ids"], r["destination"], cancel, emit_stdout)
+                    emit_stdout("result", status="completed", message="Collection saved: " + out)
                 elif action == "correct_transcript":
-                    job = completed(store, request["job_id"])
+                    job = completed(store, r["job_id"])
                     active = store.transcript(job["id"])
-                    if not active or active["folder"] != request["revision"]:
+                    if not active or active["folder"] != r["revision"]:
                         raise ValueError("Transcript changed; reopen the editor.")
-                    save_transcript(
-                        store,
-                        job,
-                        request["segments"],
-                        active["model"],
-                        active["language"],
-                        active["media_sha256"],
-                        cancel,
-                        machine_generated=False,
-                    )
+                    args = (r["segments"], active["model"], active["language"], active["media_sha256"], cancel)
+                    save_transcript(store, job, *args, machine_generated=False)
                     emit_stdout("result", status="completed", message="Reviewed transcript saved as a new revision.")
-                else:
-                    for item in request["excerpts"]:
+                elif action == "export_excerpts":
+                    for item in r["excerpts"]:
                         cancel.check()
-                        result = create_clip(
+                        res = create_clip(
                             store,
-                            request["job_id"],
+                            r["job_id"],
                             item["start"],
                             item["end"],
-                            request["destination"],
+                            r["destination"],
                             cancel,
                             emit_stdout,
                             name=item["name"],
                         )
-                        emit_stdout("log", message=item["name"] + ": " + result["output"])
-                    emit_stdout("result", status="completed", count=len(request["excerpts"]))
-                return 0
-            finally:
-                store.close()
-        if request["action"] in ("clip", "transcribe", "relink"):
-            from .media_tools import create_clip, transcribe, relink
-
-            store = Store(request.get("db"))
-            try:
-                if request["action"] == "clip":
-                    result = create_clip(
-                        store,
-                        request["job_id"],
-                        float(request["start"]),
-                        float(request["end"]),
-                        request["destination"],
-                        cancel,
-                        emit_stdout,
+                        emit_stdout("log", message=item["name"] + ": " + res["output"])
+                    emit_stdout("result", status="completed", count=len(r["excerpts"]))
+                elif action == "clip":
+                    res = create_clip(
+                        store, r["job_id"], float(r["start"]), float(r["end"]), r["destination"], cancel, emit_stdout
                     )
-                    emit_stdout(
-                        "result", status="completed", count=1, message="Clip saved: " + result["output"], **result
-                    )
-                elif request["action"] == "transcribe":
-                    if request.get("backend") == "metal":
+                    emit_stdout("result", status="completed", count=1, message="Clip saved: " + res["output"], **res)
+                elif action == "transcribe":
+                    if r.get("backend") == "metal":
                         from .media_tools import transcribe_cpp
 
-                        result = transcribe_cpp(
-                            store, request["job_id"], request.get("model_path", ""), cancel, emit_stdout
-                        )
+                        res = transcribe_cpp(store, r["job_id"], r.get("model_path", ""), cancel, emit_stdout)
                     else:
-                        result = transcribe(
+                        res = transcribe(
                             store,
-                            request["job_id"],
-                            request.get("model", "tiny"),
-                            request.get("allow_download", False),
+                            r["job_id"],
+                            r.get("model", "tiny"),
+                            r.get("allow_download", False),
                             cancel,
                             emit_stdout,
                         )
-                    emit_stdout(
-                        "result",
-                        status="completed",
-                        count=1,
-                        message=f"Transcript saved: {result['segments']} segments. Review automatic text before publishing.",
-                        **result,
-                    )
+                    msg = f"Transcript saved: {res['segments']} segments. Review automatic text before publishing."
+                    emit_stdout("result", status="completed", count=1, message=msg, **res)
                 else:
-                    results = relink(store, request["ids"], request["root"], cancel, emit_stdout)
-                    failed = sum(not r["ok"] for r in results)
+                    res = relink(store, r["ids"], r["root"], cancel, emit_stdout)
+                    failed = sum(not x["ok"] for x in res)
                     emit_stdout(
                         "result",
                         status="partial" if failed else "completed",
-                        completed=len(results) - failed,
+                        completed=len(res) - failed,
                         failed=failed,
                     )
                     return int(bool(failed))
                 return 0
             finally:
                 store.close()
-        if request["action"] == "doctor":
+        if action == "doctor":
             emit_stdout("diagnostics", report=diagnostics())
             emit_stdout("result", status="completed")
             return 0
-        if request["action"] == "verify":
+        if action == "verify":
             from .library import verify
 
             failed = 0
-            for job in request["jobs"]:
-                result = verify(job, cancel)
-                failed += not result["ok"]
-                emit_stdout("verification", **result)
+            for job in r["jobs"]:
+                res = verify(job, cancel)
+                failed += not res["ok"]
+                emit_stdout("verification", **res)
             emit_stdout(
-                "result",
-                status="failed" if failed else "completed",
-                failed=failed,
-                completed=len(request["jobs"]) - failed,
+                "result", status="failed" if failed else "completed", failed=failed, completed=len(r["jobs"]) - failed
             )
             return int(bool(failed))
-        if request["action"] == "download":
+        if action == "download":
             from .downloader import Downloader
 
-            path, info = Downloader(Options(**request["options"]), cancel, emit_stdout)._ytdlp_inline(
-                Candidate(**request["candidate"]), Path(request["work"])
+            path, info = Downloader(Options(**r["options"]), cancel, emit_stdout)._ytdlp_inline(
+                Candidate(**r["candidate"]), Path(r["work"])
             )
-            public = {key: info.get(key) for key in ("title", "uploader", "extractor_key", "id", "chapters")}
+            public = {k: info.get(k) for k in ("title", "uploader", "extractor_key", "id", "chapters")}
             emit_stdout("transfer_complete", path=str(path), info=public)
             return 0
-        if request["action"] == "inspect":
-            inspect_urls(request["urls"], Options(**request["options"]), cancel, emit_stdout)
+        if action == "inspect":
+            inspect_urls(r["urls"], Options(**r["options"]), cancel, emit_stdout)
             return 0
-        if request["action"] == "quick_download":
-            summary = run_pipeline(
-                request.get("db"),
-                request["urls"],
-                Options(**request["options"]),
+        if action == "quick_download":
+            s = run_pipeline(
+                db,
+                r["urls"],
+                Options(**r["options"]),
                 cancel,
                 emit_stdout,
-                auth=request.get("auth"),
-                transcribe_model=request.get("transcribe_model", ""),
-                allow_download=bool(request.get("allow_download", False)),
+                auth=r.get("auth"),
+                transcribe_model=r.get("transcribe_model", ""),
+                allow_download=bool(r.get("allow_download", False)),
             )
             emit_stdout(
-                "result",
-                status=summary["status"],
-                completed=summary["completed"],
-                failed=summary["failed"],
-                count=summary["completed"],
+                "result", status=s["status"], completed=s["completed"], failed=s["failed"], count=s["completed"]
             )
-            return 1 if summary["status"] in ("failed", "partial") else 0
-        if request["action"] != "run":
+            return 1 if s["status"] in ("failed", "partial") else 0
+        if action != "run":
             raise ValueError("Unknown worker action")
-        status = run_queue(
-            request.get("db"), cancel, emit_stdout, request.get("owner"), request.get("ids"), request.get("auth")
-        )
+        status = run_queue(db, cancel, emit_stdout, r.get("owner"), r.get("ids"), r.get("auth"))
         return 1 if status in ("failed", "partial") else 0
     except Cancelled:
         emit_stdout("result", status="cancelled")
@@ -189,6 +153,34 @@ def task(request):
     except Exception as exc:
         emit_stdout("error", message=redact(exc))
         return 1
+
+
+_PIPELINE_KEYS = (
+    "destination quality container audio_only audio_format audio_bitrate editing_compatible "
+    "subtitles project tags max_items max_pages cookie_file cookie_browser"
+).split()
+
+
+def _add_cookies(parser):
+    parser.add_argument("--cookie-file", default="")
+    parser.add_argument("--cookie-browser", default="")
+
+
+def _add_output_args(parser, use_defaults=True):
+    d = Options() if use_defaults else None
+    parser.add_argument("--destination", default=d.destination if d else None)
+    parser.add_argument("--quality", default="best" if d else None)
+    parser.add_argument("--container", default="native" if d else None, choices=["native", "mp4", "webm"])
+    parser.add_argument("--audio-only", action="store_true", default=False if d else None)
+    parser.add_argument("--audio-format", default="mp3" if d else None, choices=["mp3", "m4a", "flac", "wav", "opus"])
+    parser.add_argument("--audio-bitrate", type=int, default=192 if d else None)
+    parser.add_argument("--editing-compatible", action="store_true", default=False if d else None)
+    parser.add_argument("--subtitles", default="" if d else None)
+    parser.add_argument("--project", default="" if d else None)
+    parser.add_argument("--tags", default="" if d else None)
+    parser.add_argument("--max-items", type=int, default=2000 if d else None)
+    parser.add_argument("--max-pages", type=int, default=50 if d else None)
+    _add_cookies(parser)
 
 
 def main(argv=None):
@@ -200,40 +192,25 @@ def main(argv=None):
     inspect = sub.add_parser("inspect", help="Discover selectable media without downloading")
     inspect.add_argument("urls", nargs="+")
     inspect.add_argument("--max-items", type=int, default=2000)
+    inspect.add_argument("--max-pages", type=int, default=50)
+    _add_cookies(inspect)
     add = sub.add_parser("add", help="Inspect URLs and queue their discovered media")
     add.add_argument("urls", nargs="+")
-    add.add_argument("--destination", default=Options().destination)
-    add.add_argument("--quality", default="best")
-    add.add_argument("--container", default="native", choices=["native", "mp4", "webm"])
-    add.add_argument("--audio-only", action="store_true")
-    add.add_argument("--subtitles", default="")
-    add.add_argument("--max-items", type=int, default=2000)
-    for command in (inspect, add):
-        command.add_argument("--cookie-file", default="")
-        command.add_argument("--cookie-browser", default="")
-        command.add_argument("--max-pages", type=int, default=50)
-    add.add_argument("--audio-format", default="mp3", choices=["mp3", "m4a", "flac", "wav", "opus"])
-    add.add_argument("--audio-bitrate", type=int, default=192)
-    add.add_argument("--accurate-range", action="store_true")
-    add.add_argument("--segment-start", type=float)
-    add.add_argument("--segment-end", type=float)
-    add.add_argument("--editing-compatible", action="store_true")
-    add.add_argument("--automatic-subtitles", action="store_true")
-    add.add_argument("--thumbnail", action="store_true")
+    _add_output_args(add, use_defaults=True)
+    for flag in ("--accurate-range", "--automatic-subtitles", "--thumbnail"):
+        add.add_argument(flag, action="store_true")
+    for flag in ("--segment-start", "--segment-end"):
+        add.add_argument(flag, type=float)
     add.add_argument("--no-metadata", dest="embed_metadata", action="store_false")
     add.add_argument("--rate-limit", type=int, default=0, help="Bytes per second; zero is unlimited")
     add.add_argument("--max-bytes", type=int, default=Options().max_bytes)
     add.add_argument("--min-free-bytes", type=int, default=Options().min_free_bytes)
     add.add_argument("--retries", type=int, default=3)
     add.add_argument("--cooldown", type=float, default=5)
-    add.add_argument("--project", default="")
-    add.add_argument("--tags", default="")
     add.add_argument("--rights-notes", default=Options().rights_notes)
-    listing = sub.add_parser("list", help="List queue and history (redacted)")
-    listing.add_argument("--removed", action="store_true", help="Include removed records")
+    sub.add_parser("list", help="List queue and history (redacted)").add_argument("--removed", action="store_true")
     for name in ("retry", "remove", "restore", "verify"):
-        command = sub.add_parser(name)
-        command.add_argument("ids", nargs="+")
+        sub.add_parser(name).add_argument("ids", nargs="+")
     edit = sub.add_parser("edit", help="Update idle job settings with a JSON object; retains ID/history")
     edit.add_argument("id")
     edit.add_argument("settings", help="Path to JSON object of Options fields to change")
@@ -241,16 +218,17 @@ def main(argv=None):
     organize.add_argument("ids", nargs="+")
     organize.add_argument("--priority", type=int)
     organize.add_argument("--not-before", type=float)
-    for name in ("export", "backup"):
-        command = sub.add_parser(name)
-        command.add_argument("path")
+    for name, arg, desc in (
+        ("export", "path", None),
+        ("backup", "path", None),
+        ("search-transcripts", "query", "Find literal text in indexed transcript segments"),
+        ("_task", "request", argparse.SUPPRESS),
+    ):
+        sub.add_parser(name, help=desc).add_argument(arg)
     run = sub.add_parser("run", help="Run eligible queued jobs; Ctrl-C stops the current run")
     run.add_argument("--ids", nargs="+", help="Run only selected job IDs")
-    run.add_argument("--cookie-file", default="")
-    run.add_argument("--cookie-browser", default="")
-    cleanup = sub.add_parser(
-        "clean-partials", help="Inventory selected jobs' staging; --delete removes only their partial files"
-    )
+    _add_cookies(run)
+    cleanup = sub.add_parser("clean-partials", help="Inventory selected jobs' staging; --delete removes only partials")
     cleanup.add_argument("ids", nargs="+")
     cleanup.add_argument("--delete", action="store_true")
     restore_db = sub.add_parser("restore-backup", help="Restore backup to a new database, never overwriting a queue")
@@ -268,42 +246,20 @@ def main(argv=None):
     relink = sub.add_parser("relink", help="Verify and reconnect selected bundles under a new root")
     relink.add_argument("root")
     relink.add_argument("ids", nargs="+")
-    search = sub.add_parser("search-transcripts", help="Find literal text in indexed transcript segments")
-    search.add_argument("query")
     profiles_cmd = sub.add_parser("profiles", help="List or inspect saved output profiles for workflows")
     profiles_cmd.add_argument("mode", nargs="?", default="list", choices=["list", "show"])
     profiles_cmd.add_argument("name", nargs="?", default="")
-    pipe = sub.add_parser(
-        "pipeline",
-        help="Run inspect -> queue -> download -> optional transcribe/export in one composable command",
-    )
+    pipe = sub.add_parser("pipeline", help="Run inspect -> queue -> download -> optional transcribe/export")
     pipe.add_argument("urls", nargs="*", help="URLs to process (or use --stdin / --from-file)")
     pipe.add_argument("--stdin", action="store_true", help="Read one URL per line from standard input")
     pipe.add_argument("--from-file", default="", help="Read one URL per line from a text file (max 1 MiB)")
     pipe.add_argument("--profile", default="", help="Apply a saved output profile (e.g. 'Editing H.264', 'Audio MP3')")
-    pipe.add_argument("--destination")
-    pipe.add_argument("--quality")
-    pipe.add_argument("--container", choices=["native", "mp4", "webm"])
-    pipe.add_argument("--audio-only", action="store_true", default=None)
-    pipe.add_argument("--audio-format", choices=["mp3", "m4a", "flac", "wav", "opus"])
-    pipe.add_argument("--audio-bitrate", type=int)
-    pipe.add_argument("--editing-compatible", action="store_true", default=None)
-    pipe.add_argument("--subtitles")
-    pipe.add_argument("--project")
-    pipe.add_argument("--tags")
-    pipe.add_argument("--max-items", type=int)
-    pipe.add_argument("--max-pages", type=int)
-    pipe.add_argument("--cookie-file", default="")
-    pipe.add_argument("--cookie-browser", default="")
-    pipe.add_argument(
-        "--transcribe", choices=["tiny", "base", "small"], default="", help="Transcribe completed downloads"
-    )
+    _add_output_args(pipe, use_defaults=False)
+    pipe.add_argument("--transcribe", choices=["tiny", "base", "small"], default="")
     pipe.add_argument("--allow-download", action="store_true", help="Allow first-use speech model download")
     pipe.add_argument("--export-json", default="", help="Write library manifest JSON after completion")
     pipe.add_argument("--export-csv", default="", help="Write library manifest CSV after completion")
     pipe.add_argument("--json", dest="json_only", action="store_true", help="Print only final redacted JSON summary")
-    internal = sub.add_parser("_task", help=argparse.SUPPRESS)
-    internal.add_argument("request")
     args = parser.parse_args(argv)
     if args.command == "_task":
         request_path = Path(args.request)
@@ -341,10 +297,10 @@ def main(argv=None):
         if args.command == "pipeline":
             urls = list(args.urls or [])
             if args.from_file:
-                file_path = Path(args.from_file).expanduser()
-                if file_path.stat().st_size > 1024 * 1024:
+                fp = Path(args.from_file).expanduser()
+                if fp.stat().st_size > 1024 * 1024:
                     raise ValueError("URL file is too large (maximum 1 MiB).")
-                urls.extend(line.strip() for line in file_path.read_text(encoding="utf-8").splitlines() if line.strip())
+                urls.extend(line.strip() for line in fp.read_text(encoding="utf-8").splitlines() if line.strip())
             if args.stdin:
                 raw = sys.stdin.read(1024 * 1024 + 1)
                 if len(raw) > 1024 * 1024:
@@ -352,34 +308,18 @@ def main(argv=None):
                 urls.extend(line.strip() for line in raw.splitlines() if line.strip())
             if not urls:
                 raise ValueError("Provide at least one URL via arguments, --from-file, or --stdin.")
-            base_opts = resolve_profile(store, args.profile) if args.profile else {}
-            options = Options(**base_opts)
-            for key in (
-                "destination",
-                "quality",
-                "container",
-                "audio_only",
-                "audio_format",
-                "audio_bitrate",
-                "editing_compatible",
-                "subtitles",
-                "project",
-                "tags",
-                "max_items",
-                "max_pages",
-                "cookie_file",
-                "cookie_browser",
-            ):
-                val = getattr(args, key, None)
-                if val is not None:
+            options = Options(**(resolve_profile(store, args.profile) if args.profile else {}))
+            for key in _PIPELINE_KEYS:
+                if (val := getattr(args, key, None)) is not None:
                     setattr(options, key, val)
             cancel = Cancellation()
             auth = {"cookie_file": args.cookie_file, "cookie_browser": args.cookie_browser}
             emit_fn = (lambda kind, **data: None) if args.json_only else emit_stdout
             store.close()
+            store = None
             try:
                 summary = run_pipeline(
-                    store.path,
+                    args.db,
                     urls,
                     options,
                     cancel,
@@ -414,7 +354,13 @@ def main(argv=None):
             job = next((r for r in store.rows() if r["id"] == args.id), None)
             if job is None:
                 raise ValueError("Job not found.")
-            changes = json.loads(Path(args.settings).read_text(encoding="utf-8"))
+            sp = Path(args.settings)
+            if sp.stat().st_size > 1024 * 1024:
+                raise ValueError("Settings file exceeds 1 MiB.")
+            changes = json.loads(sp.read_text(encoding="utf-8"))
+            if not isinstance(changes, dict):
+                raise ValueError("Settings file must contain a JSON object.")
+            changes = {k: v for k, v in changes.items() if k not in ("cookie_file", "cookie_browser")}
             store.edit(args.id, Options(**{**job["options"], **changes}))
             return 0
         if args.command == "backup":
@@ -474,7 +420,8 @@ def main(argv=None):
         print(redact(exc), file=sys.stderr)
         return 1
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 if __name__ == "__main__":

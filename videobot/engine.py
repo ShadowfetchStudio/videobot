@@ -179,15 +179,13 @@ def run_pipeline(
 
         exports = {}
         all_rows = store.rows()
-        if export_json:
-            export_library(all_rows, export_json)
-            exports["json"] = str(Path(export_json).expanduser().resolve())
-        if export_csv:
-            export_library(all_rows, export_csv)
-            exports["csv"] = str(Path(export_csv).expanduser().resolve())
+        for fmt, target in (("json", export_json), ("csv", export_csv)):
+            if target:
+                export_library(all_rows, target)
+                exports[fmt] = str(Path(target).expanduser().resolve())
 
-        completed = sum(1 for item in results if item["status"] == "completed")
-        failed = sum(1 for item in results if item["status"] == "failed") + len(discovery_errors) + transcribe_failed
+        completed = sum(item["status"] == "completed" for item in results)
+        failed = sum(item["status"] == "failed" for item in results) + len(discovery_errors) + transcribe_failed
         status = (
             "cancelled"
             if cancel.cancelled()

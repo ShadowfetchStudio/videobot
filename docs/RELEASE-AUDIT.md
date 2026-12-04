@@ -1,4 +1,4 @@
-> Historical reference for earlier versions. For the maintained Apple silicon release and current behavior, see [VideoBot 2.3](MAC-2.3.md).
+> Historical reference for earlier versions. **Linux and Windows versions will no longer be updated going forward (macOS Apple silicon only).** For the maintained Apple silicon release and current behavior, see [the Apple silicon guide](MAC-2.3.md).
 
 # VideoBot 2.1 release audit
 

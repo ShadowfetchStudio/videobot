@@ -1,6 +1,5 @@
 """Local library operations. Originals are immutable; derived outputs are new bundles."""
 
-import hashlib
 import json
 import math
 import os
@@ -10,7 +9,7 @@ import time
 import uuid
 
 from .library import bundle_files, playable, verify
-from .runtime import media_probe, run_checked
+from .runtime import H264_ARGS, ffmpeg_base, media_probe, run_checked, sha256_file, walk_manifests
 
 MODELS = ("tiny", "base", "small")
 
@@ -33,12 +32,7 @@ def checked_media(job, cancel):
 
 
 def file_record(path, cancel):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(1024 * 1024):
-            cancel.check()
-            digest.update(block)
-    return {"name": path.name, "bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+    return {"name": path.name, "bytes": path.stat().st_size, "sha256": sha256_file(path, cancel)}
 
 
 def relink(store, ids, root, cancel, emit):
@@ -50,27 +44,14 @@ def relink(store, ids, root, cancel, emit):
     if not jobs or set(ids) != set(jobs):
         raise ValueError("Relink requires completed, visible library items.")
     matches = {key: [] for key in jobs}
-    count = 0
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        cancel.check()
-        count += 1
-        if count > 20000:
-            raise ValueError("Search exceeded 20,000 folders. Choose a narrower parent folder.")
-        dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink() and not d.startswith(".")]
-        if len(Path(directory).relative_to(root).parts) >= 8:
-            if dirs:
-                raise ValueError("Search exceeded eight folder levels. Choose a narrower parent folder.")
-            dirs[:] = []
-        if "manifest.json" not in files:
-            continue
-        manifest_path = Path(directory) / "manifest.json"
+    for folder in walk_manifests(root, cancel, strict_depth=True):
+        manifest_path = folder / "manifest.json"
         if manifest_path.is_symlink() or manifest_path.stat().st_size > 10 * 1024**2:
             continue
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            job_id = manifest.get("job_id")
+            job_id = json.loads(manifest_path.read_text(encoding="utf-8")).get("job_id")
             if job_id in jobs:
-                matches[job_id].append(str(Path(directory).resolve()))
+                matches[job_id].append(str(folder.resolve()))
         except (OSError, ValueError, AttributeError):
             continue
     results = []
@@ -154,39 +135,21 @@ def create_clip(store, job_id, start, end, destination, cancel, emit, name=None)
                 raise OSError("Clip exceeded the configured output size limit.")
 
         emit("phase", phase="Encoding marked clip")
-        command = [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-nostdin",
-            "-n",
-            "-protocol_whitelist",
-            "file,pipe,crypto",
+        codec = ["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"] if audio_only else H264_ARGS
+        cmd = [
+            *ffmpeg_base(False),
             "-i",
             str(source),
             "-ss",
             str(start),
             "-t",
             str(end - start),
+            *codec,
+            "-movflags",
+            "+faststart",
+            str(output),
         ]
-        if audio_only:
-            command += ["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"]
-        else:
-            command += [
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0?",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "18",
-                "-c:a",
-                "aac",
-            ]
-        run_checked(command + ["-movflags", "+faststart", str(output)], cancel, timeout=86400, guard=guard)
+        run_checked(cmd, cancel, timeout=86400, guard=guard)
         guard()
         media_probe(output, cancel, audio_only=audio_only)
         _, original = bundle_files(job)
@@ -219,6 +182,7 @@ def create_clip(store, job_id, start, end, destination, cancel, emit, name=None)
         (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         cancel.check()
         work.rename(final)
+        now = time.time()
         with store.db:
             store.db.execute(
                 "INSERT INTO jobs(id,identity,candidate,options,status,created,updated,output) VALUES(?,?,?,?,?,?,?,?)",
@@ -228,8 +192,8 @@ def create_clip(store, job_id, start, end, destination, cancel, emit, name=None)
                     json.dumps(candidate),
                     json.dumps(options),
                     "completed",
-                    time.time(),
-                    time.time(),
+                    now,
+                    now,
                     str(final),
                 ),
             )
@@ -315,6 +279,13 @@ def save_transcript(store, job, segments, model, language, media_sha256, cancel,
             shutil.rmtree(temporary)
 
 
+def _finish_transcript(store, job, source, rows, model, language, cancel):
+    _, manifest = bundle_files(job)
+    digest = next(f["sha256"] for f in manifest["files"] if f["name"] == source.name)
+    path = save_transcript(store, job, rows, model, language, digest, cancel)
+    return {"job_id": job["id"], "output": path, "segments": len(rows), "language": language}
+
+
 def transcribe(store, job_id, model, allow_download, cancel, emit):
     if model not in MODELS:
         raise ValueError("Choose tiny, base or small.")
@@ -346,10 +317,7 @@ def transcribe(store, job_id, model, allow_download, cancel, emit):
         rows.append({"start": segment.start, "end": segment.end, "text": segment.text})
         emit("progress", phase="Transcribing locally", percent=min(99, segment.end / max(info.duration, 1) * 100))
     cancel.check()
-    _, manifest = bundle_files(job)
-    digest = next(f["sha256"] for f in manifest["files"] if f["name"] == source.name)
-    path = save_transcript(store, job, rows, model, info.language, digest, cancel)
-    return {"job_id": job_id, "output": path, "segments": len(rows), "language": info.language}
+    return _finish_transcript(store, job, source, rows, model, info.language, cancel)
 
 
 def transcribe_cpp(store, job_id, model_path, cancel, emit):
@@ -371,26 +339,10 @@ def transcribe_cpp(store, job_id, model_path, cancel, emit):
     if shutil.disk_usage(store.path.parent).free < duration * 32000 + 512 * 1024**2:
         raise OSError("Insufficient space for decoded speech and a 512 MiB reserve.")
     with tempfile.TemporaryDirectory(prefix=".speech-", dir=store.path.parent) as temp:
-        wav = Path(temp) / "audio.wav"
-        output = Path(temp) / "recognized"
+        wav, output = Path(temp) / "audio.wav", Path(temp) / "recognized"
         emit("phase", phase="Preparing audio for Apple Metal transcription")
         run_checked(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-nostdin",
-                "-i",
-                str(source),
-                "-vn",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(wav),
-            ],
+            [*ffmpeg_base(), "-i", str(source), "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
             cancel,
             timeout=86400,
         )
@@ -400,13 +352,10 @@ def transcribe_cpp(store, job_id, model_path, cancel, emit):
             cancel,
             timeout=86400,
         )
-        data = json.loads(output.with_suffix(".json").read_text())
+        data = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
         rows = [
             {"start": s["offsets"]["from"] / 1000, "end": s["offsets"]["to"] / 1000, "text": s["text"]}
             for s in data["transcription"]
         ]
-        _, manifest = bundle_files(job)
-        digest = next(f["sha256"] for f in manifest["files"] if f["name"] == source.name)
         language = data.get("result", {}).get("language", "unknown")
-        path = save_transcript(store, job, rows, "whisper.cpp:" + model.name, language, digest, cancel)
-        return {"job_id": job_id, "output": path, "segments": len(rows), "language": language}
+        return _finish_transcript(store, job, source, rows, "whisper.cpp:" + model.name, language, cancel)

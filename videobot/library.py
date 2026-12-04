@@ -1,32 +1,12 @@
 """Read-only library integrity/export helpers. Never infer a user file is disposable."""
 
 import csv
-import hashlib
 import json
 from pathlib import Path
 
-from .runtime import public_data
+from .runtime import public_data, sha256_file
 
-MEDIA = {
-    ".mp4",
-    ".mov",
-    ".mkv",
-    ".webm",
-    ".avi",
-    ".wmv",
-    ".flv",
-    ".ts",
-    ".mpeg",
-    ".mp3",
-    ".m4a",
-    ".flac",
-    ".wav",
-    ".opus",
-    ".ogg",
-    ".aac",
-    ".aiff",
-    ".aif",
-}
+MEDIA = set(".mp4 .mov .mkv .webm .avi .wmv .flv .ts .mpeg .mp3 .m4a .flac .wav .opus .ogg .aac .aiff .aif".split())
 
 
 def bundle_files(job):
@@ -61,13 +41,8 @@ def verify(job, cancel):
     errors = []
     for item in manifest["files"]:
         path = root / item["name"]
-        digest = hashlib.sha256()
         try:
-            with path.open("rb") as stream:
-                while block := stream.read(1024 * 1024):
-                    cancel.check()
-                    digest.update(block)
-            if digest.hexdigest() != item["sha256"] or path.stat().st_size != item["bytes"]:
+            if sha256_file(path, cancel) != item["sha256"] or path.stat().st_size != item["bytes"]:
                 errors.append(item["name"] + ": changed")
         except OSError:
             errors.append(item["name"] + ": missing or unreadable")

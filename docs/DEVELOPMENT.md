@@ -1,4 +1,6 @@
-# Development and packaging — 2.3 Apple silicon
+# Development and packaging — Apple silicon macOS
+
+> **Platform policy:** Linux and Windows versions will no longer be updated going forward (macOS Apple silicon only).
 
 ```sh
 python -m pip install --require-hashes -r requirements-dev-lock.txt
@@ -26,7 +28,7 @@ python scripts/build.py
 
 The PyInstaller build bundles Python, Qt/PySide6 Essentials, yt-dlp, EJS and Playwright. It collects installed production dependency license/notice files under `THIRD-PARTY-NOTICES`, with a version and upstream-link index. Qt libraries remain separate shared libraries in the directory-style bundle. Bundled headless Chromium requires the install command above. FFmpeg/ffprobe and a JS runtime remain explicit system dependencies. The Diagnostics action shows what is available. Distribution must include applicable third-party license notices; the repository's MIT license does not replace dependency licenses.
 
-The Desktop packages workflow builds only an Apple silicon macOS disk image with SHA-256 checksums. The app is ad-hoc signed and is not Apple notarized. Workflow artifacts are build outputs; they are not automatically advertised as a published release. Verify the release audit before publishing.
+The Desktop packages workflow builds only an Apple silicon macOS disk image with SHA-256 checksums; Linux and Windows versions will no longer be updated going forward. The app is ad-hoc signed and is not Apple notarized. Workflow artifacts are build outputs; they are not automatically advertised as a published release. Verify the release audit before publishing.
 
 `VideoBot.app` in the repository is the historical source launcher. New generated bundles live only under `dist/`; do not replace the tracked launcher with a large generated build.
 

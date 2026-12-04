@@ -84,18 +84,12 @@ class MediaDialog(QDialog):
         self.timeline.sliderMoved.connect(self.player.setPosition)
         left_layout.addWidget(self.timeline)
         controls = QHBoxLayout()
-        self.play_button = QPushButton("Play")
-        self.play_button.clicked.connect(self.toggle_play)
-        controls.addWidget(self.play_button)
+        self.play_button = self._btn("Play", self.toggle_play, controls)
         self.clock = QLabel("00:00:00.000")
-        controls.addWidget(self.clock)
-        controls.addWidget(QLabel("Volume"))
-        volume = QSlider(Qt.Orientation.Horizontal)
-        volume.setRange(0, 100)
-        volume.setValue(80)
-        volume.setMaximumWidth(100)
+        volume = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=100, value=80, maximumWidth=100)
         volume.valueChanged.connect(lambda value: self.audio.setVolume(value / 100))
-        controls.addWidget(volume)
+        for w in (self.clock, QLabel("Volume"), volume):
+            controls.addWidget(w)
         left_layout.addLayout(controls)
         markers = QHBoxLayout()
         self.mark_in, self.mark_out = QDoubleSpinBox(), QDoubleSpinBox()
@@ -105,15 +99,13 @@ class MediaDialog(QDialog):
             spin.setRange(0, 8640000)
             spin.setSuffix(" s")
             spin.setValue(value)
-            button = QPushButton("Mark " + label)
-            button.clicked.connect(lambda checked=False, control=spin: control.setValue(self.player.position() / 1000))
-            markers.addWidget(button)
+            self._btn(
+                "Mark " + label, lambda _=False, control=spin: control.setValue(self.player.position() / 1000), markers
+            )
             markers.addWidget(spin)
             spin.valueChanged.connect(self.markers_changed)
         left_layout.addLayout(markers)
-        self.clip_button = QPushButton("Export marked clip…")
-        self.clip_button.clicked.connect(self.export_clip)
-        left_layout.addWidget(self.clip_button)
+        self.clip_button = self._btn("Export marked clip…", self.export_clip, left_layout)
         split.addWidget(left)
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -121,17 +113,21 @@ class MediaDialog(QDialog):
         self.model = QComboBox()
         self.model.addItems(MODELS)
         self.model.setToolTip("Tiny: fastest. Base: balanced. Small: more accurate, slower. CPU only.")
-        right_layout.addWidget(self.model)
         self.metal = QCheckBox("Use Apple Metal via whisper.cpp")
         self.metal.setToolTip(
             "Optional: install whisper-cpp and choose a local GGML model. CPU engine stays available."
         )
-        right_layout.addWidget(self.metal)
         self.metal_model = QLineEdit(window.store.setting("metal_model", ""))
         self.metal_model.setPlaceholderText("Local whisper.cpp .bin model")
         self.metal_model.setAccessibleName("Whisper.cpp model file")
-        right_layout.addWidget(self.metal_model)
-        choose_model = QPushButton("Choose Metal model…")
+        self.metal_model.editingFinished.connect(
+            lambda: window.store.set_setting("metal_model", self.metal_model.text().strip())
+        )
+        self.allow_download = QCheckBox("Allow model download on first use")
+        self.allow_download.setToolTip(
+            "Downloads open Whisper weights from Hugging Face. Audio stays on this computer. Tiny ~75 MB; base ~145 MB; small ~485 MB."
+        )
+        self.metal.toggled.connect(lambda c: (self.model.setEnabled(not c), self.allow_download.setEnabled(not c)))
 
         def choose():
             path, _ = QFileDialog.getOpenFileName(self, "Local GGML model", "", "GGML model (*.bin)")
@@ -139,44 +135,30 @@ class MediaDialog(QDialog):
                 self.metal_model.setText(path)
                 window.store.set_setting("metal_model", path)
 
-        choose_model.clicked.connect(choose)
-        right_layout.addWidget(choose_model)
-        self.metal.toggled.connect(lambda checked: self.model.setEnabled(not checked))
-        self.allow_download = QCheckBox("Allow model download on first use")
-        self.metal.toggled.connect(lambda checked: self.allow_download.setEnabled(not checked))
-        self.metal_model.editingFinished.connect(
-            lambda: window.store.set_setting("metal_model", self.metal_model.text().strip())
-        )
-        self.allow_download.setToolTip(
-            "Downloads open Whisper weights from Hugging Face. Audio stays on this computer. Tiny ~75 MB; base ~145 MB; small ~485 MB."
-        )
-        right_layout.addWidget(self.allow_download)
-        self.transcribe_button = QPushButton("Transcribe locally")
-        self.transcribe_button.clicked.connect(self.transcribe)
-        right_layout.addWidget(self.transcribe_button)
+        for w in (
+            self.model,
+            self.metal,
+            self.metal_model,
+            self._btn("Choose Metal model…", choose),
+            self.allow_download,
+        ):
+            right_layout.addWidget(w)
+        self.transcribe_button = self._btn("Transcribe locally", self.transcribe, right_layout)
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Find words in this transcript…")
         self.filter.textChanged.connect(self.load_transcript)
-        right_layout.addWidget(self.filter)
         self.lines = QListWidget()
         self.lines.setWordWrap(True)
         self.lines.setSpacing(6)
         self.lines.itemClicked.connect(
             lambda item: self.player.setPosition(int(item.data(Qt.ItemDataRole.UserRole) * 1000))
         )
+        right_layout.addWidget(self.filter)
         right_layout.addWidget(self.lines, 1)
-        self.open_transcript = QPushButton("Open TXT / VTT / JSON folder")
-        self.open_transcript.clicked.connect(self.open_sidecars)
-        right_layout.addWidget(self.open_transcript)
-        self.edit_transcript = QPushButton("Correct transcript…")
-        self.edit_transcript.clicked.connect(self.correct_transcript)
-        right_layout.addWidget(self.edit_transcript)
-        self.excerpt_button = QPushButton("Save named excerpt…")
-        self.excerpt_button.clicked.connect(self.save_excerpt)
-        left_layout.addWidget(self.excerpt_button)
-        self.excerpts_button = QPushButton("Export saved excerpts…")
-        self.excerpts_button.clicked.connect(self.export_excerpts)
-        left_layout.addWidget(self.excerpts_button)
+        self.open_transcript = self._btn("Open TXT / VTT / JSON folder", self.open_sidecars, right_layout)
+        self.edit_transcript = self._btn("Correct transcript…", self.correct_transcript, right_layout)
+        self.excerpt_button = self._btn("Save named excerpt…", self.save_excerpt, left_layout)
+        self.excerpts_button = self._btn("Export saved excerpts…", self.export_excerpts, left_layout)
         note = QLabel("Automatic transcripts can contain errors. Review them before publishing.")
         note.setWordWrap(True)
         right_layout.addWidget(note)
@@ -191,12 +173,8 @@ class MediaDialog(QDialog):
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
         footer = QHBoxLayout()
-        self.stop_button = QPushButton("Stop background task")
-        self.stop_button.clicked.connect(window.stop)
-        footer.addWidget(self.stop_button)
-        close = QPushButton("Close preview")
-        close.clicked.connect(self.close)
-        footer.addWidget(close)
+        self.stop_button = self._btn("Stop background task", window.stop, footer)
+        self._btn("Close preview", self.close, footer)
         layout.addLayout(footer)
         self.player.durationChanged.connect(self.duration_changed)
         self.player.positionChanged.connect(self.position_changed)
@@ -213,12 +191,43 @@ class MediaDialog(QDialog):
         if not path:
             raise ValueError("Media is missing; relink the bundle first.")
         self.player.setSource(QUrl.fromLocalFile(str(path.resolve())))
+        self._has_transcript = False
+        self._has_excerpts = bool(self.window.store.setting("excerpts:" + self.job["id"], []))
         self.load_transcript()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.sync_task)
         self.timer.start(300)
         self.markers_changed()
         self.sync_task()
+
+    @staticmethod
+    def _btn(text, slot, parent_layout=None):
+        btn = QPushButton(text)
+        btn.clicked.connect(slot)
+        if parent_layout is not None:
+            parent_layout.addWidget(btn)
+        return btn
+
+    def _task(self, action, pause=False, **extra):
+        if pause:
+            self.player.pause()
+        self.window.start_task({"action": action, "db": str(self.window.store.path), "job_id": self.job["id"], **extra})
+
+    def keyPressEvent(self, event):
+        if not isinstance(self.focusWidget(), (QLineEdit, QDoubleSpinBox)):
+            actions = {
+                Qt.Key.Key_Space: self.toggle_play,
+                Qt.Key.Key_I: lambda: self.mark_in.setValue(self.player.position() / 1000),
+                Qt.Key.Key_O: lambda: self.mark_out.setValue(self.player.position() / 1000),
+                Qt.Key.Key_Left: lambda: self.player.setPosition(max(0, self.player.position() - 5000)),
+                Qt.Key.Key_Right: lambda: self.player.setPosition(
+                    min(self.player.duration(), self.player.position() + 5000)
+                ),
+            }
+            if fn := actions.get(event.key()):
+                fn()
+                return
+        super().keyPressEvent(event)
 
     def media_status(self, status):
         if status == QMediaPlayer.MediaStatus.LoadedMedia and not self.loaded:
@@ -255,17 +264,18 @@ class MediaDialog(QDialog):
 
     def sync_task(self):
         busy = bool(self.window.worker and self.window.worker.isRunning())
-        self.clip_button.setEnabled(not busy and self.loaded and self.mark_out.value() > self.mark_in.value())
-        self.transcribe_button.setEnabled(not busy and self.loaded)
-        self.stop_button.setEnabled(busy)
-        self.edit_transcript.setEnabled(not busy and bool(self.window.store.transcript(self.job["id"])))
-        self.excerpt_button.setEnabled(not busy and self.mark_out.value() > self.mark_in.value())
-        self.excerpts_button.setEnabled(not busy and bool(self.window.store.setting("excerpts:" + self.job["id"], [])))
         if busy:
             self.message.setText(self.window.status.text())
         elif getattr(self, "was_busy", False):
             self.message.setText(self.window.status.text())
             self.load_transcript()
+            self._has_excerpts = bool(self.window.store.setting("excerpts:" + self.job["id"], []))
+        self.clip_button.setEnabled(not busy and self.loaded and self.mark_out.value() > self.mark_in.value())
+        self.transcribe_button.setEnabled(not busy and self.loaded)
+        self.stop_button.setEnabled(busy)
+        self.edit_transcript.setEnabled(not busy and self._has_transcript)
+        self.excerpt_button.setEnabled(not busy and self.mark_out.value() > self.mark_in.value())
+        self.excerpts_button.setEnabled(not busy and self._has_excerpts)
         self.was_busy = busy
 
     def export_clip(self):
@@ -273,36 +283,23 @@ class MediaDialog(QDialog):
             self, "Choose destination for a new clip bundle", str(Path(self.job["output"]).parent)
         )
         if folder:
-            self.player.pause()
-            self.window.start_task(
-                {
-                    "action": "clip",
-                    "db": str(self.window.store.path),
-                    "job_id": self.job["id"],
-                    "start": self.mark_in.value(),
-                    "end": self.mark_out.value(),
-                    "destination": folder,
-                }
-            )
+            self._task("clip", pause=True, start=self.mark_in.value(), end=self.mark_out.value(), destination=folder)
 
     def transcribe(self):
-        self.player.pause()
-        self.window.start_task(
-            {
-                "action": "transcribe",
-                "db": str(self.window.store.path),
-                "job_id": self.job["id"],
-                "model": self.model.currentText(),
-                "allow_download": self.allow_download.isChecked(),
-                "backend": "metal" if self.metal.isChecked() else "cpu",
-                "model_path": self.metal_model.text(),
-            }
+        self._task(
+            "transcribe",
+            pause=True,
+            model=self.model.currentText(),
+            allow_download=self.allow_download.isChecked(),
+            backend="metal" if self.metal.isChecked() else "cpu",
+            model_path=self.metal_model.text(),
         )
 
     def load_transcript(self, *_):
         self.lines.clear()
         transcript = self.window.store.transcript(self.job["id"])
-        self.open_transcript.setEnabled(bool(transcript))
+        self._has_transcript = bool(transcript)
+        self.open_transcript.setEnabled(self._has_transcript)
         if not transcript:
             return
         query = self.filter.text().strip().casefold()
@@ -336,15 +333,7 @@ class MediaDialog(QDialog):
         layout.addWidget(buttons)
         if dialog.exec():
             segments = [{**segment, "text": table.item(i, 2).text()} for i, segment in enumerate(active["segments"])]
-            self.window.start_task(
-                {
-                    "action": "correct_transcript",
-                    "db": str(self.window.store.path),
-                    "job_id": self.job["id"],
-                    "revision": active["folder"],
-                    "segments": segments,
-                }
-            )
+            self._task("correct_transcript", revision=active["folder"], segments=segments)
         dialog.deleteLater()
 
     def save_excerpt(self):
@@ -354,6 +343,7 @@ class MediaDialog(QDialog):
             excerpts = self.window.store.setting(key, [])
             excerpts.append({"name": name.strip()[:200], "start": self.mark_in.value(), "end": self.mark_out.value()})
             self.window.store.set_setting(key, excerpts)
+            self._has_excerpts = bool(excerpts)
             self.message.setText(f"Saved {len(excerpts)} named excerpt(s).")
 
     def export_excerpts(self):
@@ -362,16 +352,7 @@ class MediaDialog(QDialog):
             return
         folder = QFileDialog.getExistingDirectory(self, f"Export {len(excerpts)} saved excerpts")
         if folder:
-            self.player.pause()
-            self.window.start_task(
-                {
-                    "action": "export_excerpts",
-                    "db": str(self.window.store.path),
-                    "job_id": self.job["id"],
-                    "excerpts": excerpts,
-                    "destination": folder,
-                }
-            )
+            self._task("export_excerpts", pause=True, excerpts=excerpts, destination=folder)
 
     def open_sidecars(self):
         transcript = self.window.store.transcript(self.job["id"])
@@ -391,23 +372,15 @@ class TranscriptSearch(QDialog):
         self.setWindowTitle("Search all library transcripts")
         self.resize(780, 500)
         layout = QVBoxLayout(self)
-        query = QLineEdit()
-        query.setPlaceholderText("Search spoken words across completed library items…")
-        layout.addWidget(query)
-        self.results = QListWidget()
-        self.results.setWordWrap(True)
-        self.results.setSpacing(6)
-        layout.addWidget(self.results)
-        note = QLabel("Up to 200 matches. Double-click a result to open its media at that timestamp.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        query = QLineEdit(placeholderText="Search spoken words across completed library items…")
+        self.results = QListWidget(wordWrap=True, spacing=6)
+        note = QLabel("Up to 200 matches. Double-click a result to open its media at that timestamp.", wordWrap=True)
         word_search = QCheckBox("Indexed word / phrase search (whole words)")
-        layout.addWidget(word_search)
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.setInterval(250)
-        query.textChanged.connect(lambda: timer.start())
-        word_search.toggled.connect(lambda: timer.start())
+        for w in (query, self.results, note, word_search):
+            layout.addWidget(w)
+        timer = QTimer(self, singleShot=True, interval=250)
+        query.textChanged.connect(timer.start)
+        word_search.toggled.connect(timer.start)
 
         def search():
             self.results.clear()
@@ -420,12 +393,9 @@ class TranscriptSearch(QDialog):
 
         def open_result(item):
             job_id, position = item.data(Qt.ItemDataRole.UserRole)
-            job = next((j for j in window.store.rows() if j["id"] == job_id), None)
-            if job:
+            if job := next((j for j in window.store.rows() if j["id"] == job_id), None):
                 try:
-                    dialog = MediaDialog(window, job, position)
-                    dialog.exec()
-                    dialog.deleteLater()
+                    window._exec_dialog(MediaDialog(window, job, position))
                 except Exception as exc:
                     window._error(exc)
 

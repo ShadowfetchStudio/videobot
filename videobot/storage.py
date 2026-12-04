@@ -31,27 +31,20 @@ def source_identity(candidate):
     return normalize_url(candidate.url)
 
 
+_IDENTITY_KEYS = (
+    "destination quality container audio_only audio_format audio_bitrate subtitles "
+    "automatic_subtitles thumbnail embed_metadata editing_compatible segment_start "
+    "segment_end accurate_range project"
+).split()
+_LEGACY_IDENTITY_KEYS = [
+    k for k in _IDENTITY_KEYS if k not in ("audio_format", "audio_bitrate", "accurate_range", "project")
+]
+
+
 def output_identity(candidate, options):
-    source = source_identity(candidate)
-    keys = (
-        "destination",
-        "quality",
-        "container",
-        "audio_only",
-        "audio_format",
-        "audio_bitrate",
-        "subtitles",
-        "automatic_subtitles",
-        "thumbnail",
-        "embed_metadata",
-        "editing_compatible",
-        "segment_start",
-        "segment_end",
-        "accurate_range",
-        "project",
-    )
+    pub = options.public_dict()
     return hashlib.sha256(
-        json.dumps([source, {k: options.public_dict()[k] for k in keys}], sort_keys=True).encode()
+        json.dumps([source_identity(candidate), {k: pub[k] for k in _IDENTITY_KEYS}], sort_keys=True).encode()
     ).hexdigest()
 
 
@@ -71,6 +64,15 @@ class Store:
         self.db = sqlite3.connect(self.path, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 26:
+            self._init_schema()
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
+
+    def _init_schema(self):
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
@@ -91,9 +93,8 @@ class Store:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             columns = {r[1] for r in self.db.execute("PRAGMA table_info(jobs)")}
-            if "process_created" not in columns:
-                self.db.execute("ALTER TABLE jobs ADD COLUMN process_created REAL DEFAULT 0")
             for name, declaration in {
+                "process_created": "REAL DEFAULT 0",
                 "priority": "INTEGER DEFAULT 0",
                 "not_before": "REAL DEFAULT 0",
                 "removed": "INTEGER DEFAULT 0",
@@ -101,7 +102,6 @@ class Store:
             }.items():
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
-        # Re-key old Generic records without deleting historical duplicates.
         if not self.setting("generic_identity_v23", False):
             with self.db:
                 for row in self.db.execute(
@@ -126,10 +126,14 @@ class Store:
                 self.db.execute("DELETE FROM transcript_words")
                 self.db.execute("INSERT INTO transcript_words SELECT job_id,ordinal,text FROM transcript_segments")
             self.set_setting("fts_initialized", True)
-        try:
-            self.path.chmod(0o600)
-        except OSError:
-            pass
+        self.db.execute("PRAGMA user_version=26")
+
+    def jobs_fingerprint(self):
+        dv = self.db.execute("PRAGMA data_version").fetchone()[0]
+        row = self.db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated), 0), COALESCE(SUM(removed), 0) FROM jobs"
+        ).fetchone()
+        return (dv, row[0], row[1], row[2])
 
     def close(self):
         self.db.close()
@@ -143,23 +147,12 @@ class Store:
         defaults = Options()
         added_keys = ("audio_format", "audio_bitrate", "accurate_range", "project")
         if all(getattr(options, k) == getattr(defaults, k) for k in added_keys):
-            source = source_identity(candidate)
-            old_keys = (
-                "destination",
-                "quality",
-                "container",
-                "audio_only",
-                "subtitles",
-                "automatic_subtitles",
-                "thumbnail",
-                "embed_metadata",
-                "editing_compatible",
-                "segment_start",
-                "segment_end",
-            )
+            pub = options.public_dict()
             identities.append(
                 hashlib.sha256(
-                    json.dumps([source, {k: options.public_dict()[k] for k in old_keys}], sort_keys=True).encode()
+                    json.dumps(
+                        [source_identity(candidate), {k: pub[k] for k in _LEGACY_IDENTITY_KEYS}], sort_keys=True
+                    ).encode()
                 ).hexdigest()
             )
         found = self.db.execute(
@@ -169,8 +162,7 @@ class Store:
             if found["removed"]:
                 self.restore([found["id"]])
             return found["id"], False
-        job_id = uuid.uuid4().hex
-        now = time.time()
+        job_id, now = uuid.uuid4().hex, time.time()
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO jobs(id,identity,candidate,options,status,created,updated) VALUES(?,?,?,?,?,?,?)",
@@ -219,17 +211,17 @@ class Store:
         if not_before is not None and not 0 <= not_before < 32503680000:
             raise ValueError("Invalid scheduled time.")
         with self.db:
-            for job_id in ids:
-                if priority is not None:
-                    self.db.execute(
-                        "UPDATE jobs SET priority=?,updated=? WHERE id=? AND status!='running'",
-                        (priority, time.time(), job_id),
-                    )
-                if not_before is not None:
-                    self.db.execute(
-                        "UPDATE jobs SET not_before=?,updated=? WHERE id=? AND status IN ('queued','failed','cancelled')",
-                        (not_before, time.time(), job_id),
-                    )
+            now = time.time()
+            if priority is not None:
+                self.db.executemany(
+                    "UPDATE jobs SET priority=?,updated=? WHERE id=? AND status!='running'",
+                    [(priority, now, j) for j in ids],
+                )
+            if not_before is not None:
+                self.db.executemany(
+                    "UPDATE jobs SET not_before=?,updated=? WHERE id=? AND status IN ('queued','failed','cancelled')",
+                    [(not_before, now, j) for j in ids],
+                )
 
     def backup(self, target):
         target = Path(target).expanduser().resolve()
@@ -289,47 +281,48 @@ class Store:
     def recover(self):
         """Only recover jobs whose owning OS process demonstrably no longer exists."""
         count = 0
-        for row in self.db.execute("SELECT id,owner,pid,process_created FROM jobs WHERE status='running'").fetchall():
+        for r in self.db.execute("SELECT id,owner,pid,process_created FROM jobs WHERE status='running'").fetchall():
             try:
-                if not row["pid"]:
-                    raise ProcessLookupError()
-                process = psutil.Process(row["pid"])
-                if row["process_created"] and abs(process.create_time() - row["process_created"]) > 0.01:
-                    raise ProcessLookupError()
-                if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+                p = psutil.Process(r["pid"]) if r["pid"] else None
+                if (
+                    not p
+                    or (r["process_created"] and abs(p.create_time() - r["process_created"]) > 0.01)
+                    or not p.is_running()
+                    or p.status() == psutil.STATUS_ZOMBIE
+                ):
                     raise ProcessLookupError()
             except (ProcessLookupError, psutil.NoSuchProcess):
                 with self.db:
-                    result = self.db.execute(
+                    count += self.db.execute(
                         "UPDATE jobs SET status='cancelled',pid=0,error='Interrupted by shutdown; retry to resume.',updated=? "
                         "WHERE id=? AND status='running' AND owner=? AND pid=? AND process_created=?",
-                        (time.time(), row["id"], row["owner"], row["pid"], row["process_created"]),
-                    )
-                count += result.rowcount
+                        (time.time(), r["id"], r["owner"], r["pid"], r["process_created"]),
+                    ).rowcount
             except (PermissionError, psutil.AccessDenied):
                 pass
         return count
 
     def retry(self, ids):
+        now = time.time()
         with self.db:
-            for job_id in ids:
-                self.db.execute(
-                    "UPDATE jobs SET status='queued',error='',updated=? WHERE id=? AND status IN ('failed','cancelled')",
-                    (time.time(), job_id),
-                )
+            self.db.executemany(
+                "UPDATE jobs SET status='queued',error='',updated=? WHERE id=? AND status IN ('failed','cancelled')",
+                [(now, job_id) for job_id in ids],
+            )
 
     def remove(self, ids):
         # Removes records only. Never removes downloaded user files.
+        now = time.time()
         with self.db:
-            for job_id in ids:
-                self.db.execute(
-                    "UPDATE jobs SET removed=1,updated=? WHERE id=? AND status!='running'", (time.time(), job_id)
-                )
+            self.db.executemany(
+                "UPDATE jobs SET removed=1,updated=? WHERE id=? AND status!='running'",
+                [(now, job_id) for job_id in ids],
+            )
 
     def restore(self, ids):
+        now = time.time()
         with self.db:
-            for job_id in ids:
-                self.db.execute("UPDATE jobs SET removed=0,updated=? WHERE id=?", (time.time(), job_id))
+            self.db.executemany("UPDATE jobs SET removed=0,updated=? WHERE id=?", [(now, job_id) for job_id in ids])
 
     def setting(self, key, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
