@@ -6,7 +6,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from .engine import inspect_urls, run_queue
+from .engine import default_profiles, inspect_urls, resolve_profile, run_pipeline, run_queue
 from .models import Candidate, Options
 from .runtime import Cancelled, Cancellation, configure_tool_path, diagnostics, emit_stdout, public_data, redact
 from .storage import Store
@@ -158,6 +158,25 @@ def task(request):
         if request["action"] == "inspect":
             inspect_urls(request["urls"], Options(**request["options"]), cancel, emit_stdout)
             return 0
+        if request["action"] == "quick_download":
+            summary = run_pipeline(
+                request.get("db"),
+                request["urls"],
+                Options(**request["options"]),
+                cancel,
+                emit_stdout,
+                auth=request.get("auth"),
+                transcribe_model=request.get("transcribe_model", ""),
+                allow_download=bool(request.get("allow_download", False)),
+            )
+            emit_stdout(
+                "result",
+                status=summary["status"],
+                completed=summary["completed"],
+                failed=summary["failed"],
+                count=summary["completed"],
+            )
+            return 1 if summary["status"] in ("failed", "partial") else 0
         if request["action"] != "run":
             raise ValueError("Unknown worker action")
         status = run_queue(
@@ -251,6 +270,36 @@ def main(argv=None):
     relink.add_argument("ids", nargs="+")
     search = sub.add_parser("search-transcripts", help="Find literal text in indexed transcript segments")
     search.add_argument("query")
+    profiles_cmd = sub.add_parser("profiles", help="List or inspect saved output profiles for workflows")
+    profiles_cmd.add_argument("mode", nargs="?", default="list", choices=["list", "show"])
+    profiles_cmd.add_argument("name", nargs="?", default="")
+    pipe = sub.add_parser(
+        "pipeline",
+        help="Run inspect -> queue -> download -> optional transcribe/export in one composable command",
+    )
+    pipe.add_argument("urls", nargs="*", help="URLs to process (or use --stdin / --from-file)")
+    pipe.add_argument("--stdin", action="store_true", help="Read one URL per line from standard input")
+    pipe.add_argument("--from-file", default="", help="Read one URL per line from a text file (max 1 MiB)")
+    pipe.add_argument("--profile", default="", help="Apply a saved output profile (e.g. 'Editing H.264', 'Audio MP3')")
+    pipe.add_argument("--destination")
+    pipe.add_argument("--quality")
+    pipe.add_argument("--container", choices=["native", "mp4", "webm"])
+    pipe.add_argument("--audio-only", action="store_true", default=None)
+    pipe.add_argument("--audio-format", choices=["mp3", "m4a", "flac", "wav", "opus"])
+    pipe.add_argument("--audio-bitrate", type=int)
+    pipe.add_argument("--editing-compatible", action="store_true", default=None)
+    pipe.add_argument("--subtitles")
+    pipe.add_argument("--project")
+    pipe.add_argument("--tags")
+    pipe.add_argument("--max-items", type=int)
+    pipe.add_argument("--max-pages", type=int)
+    pipe.add_argument("--cookie-file", default="")
+    pipe.add_argument("--cookie-browser", default="")
+    pipe.add_argument("--transcribe", choices=["tiny", "base", "small"], default="", help="Transcribe completed downloads")
+    pipe.add_argument("--allow-download", action="store_true", help="Allow first-use speech model download")
+    pipe.add_argument("--export-json", default="", help="Write library manifest JSON after completion")
+    pipe.add_argument("--export-csv", default="", help="Write library manifest CSV after completion")
+    pipe.add_argument("--json", dest="json_only", action="store_true", help="Print only final redacted JSON summary")
     internal = sub.add_parser("_task", help=argparse.SUPPRESS)
     internal.add_argument("request")
     args = parser.parse_args(argv)
@@ -278,6 +327,73 @@ def main(argv=None):
         if args.command == "search-transcripts":
             print(json.dumps(public_data(store.search_transcripts(args.query)), indent=2, ensure_ascii=False))
             return 0
+        if args.command == "profiles":
+            profiles = store.setting("profiles") or default_profiles()
+            if args.mode == "show":
+                if not args.name:
+                    raise ValueError("Provide a profile name to show.")
+                print(json.dumps(public_data(resolve_profile(store, args.name)), indent=2))
+            else:
+                print(json.dumps(sorted(profiles), indent=2))
+            return 0
+        if args.command == "pipeline":
+            urls = list(args.urls or [])
+            if args.from_file:
+                file_path = Path(args.from_file).expanduser()
+                if file_path.stat().st_size > 1024 * 1024:
+                    raise ValueError("URL file is too large (maximum 1 MiB).")
+                urls.extend(line.strip() for line in file_path.read_text(encoding="utf-8").splitlines() if line.strip())
+            if args.stdin:
+                raw = sys.stdin.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("Standard input URL list exceeds 1 MiB.")
+                urls.extend(line.strip() for line in raw.splitlines() if line.strip())
+            if not urls:
+                raise ValueError("Provide at least one URL via arguments, --from-file, or --stdin.")
+            base_opts = resolve_profile(store, args.profile) if args.profile else {}
+            options = Options(**base_opts)
+            for key in (
+                "destination",
+                "quality",
+                "container",
+                "audio_only",
+                "audio_format",
+                "audio_bitrate",
+                "editing_compatible",
+                "subtitles",
+                "project",
+                "tags",
+                "max_items",
+                "max_pages",
+                "cookie_file",
+                "cookie_browser",
+            ):
+                val = getattr(args, key, None)
+                if val is not None:
+                    setattr(options, key, val)
+            cancel = Cancellation()
+            auth = {"cookie_file": args.cookie_file, "cookie_browser": args.cookie_browser}
+            emit_fn = (lambda kind, **data: None) if args.json_only else emit_stdout
+            store.close()
+            try:
+                summary = run_pipeline(
+                    store.path,
+                    urls,
+                    options,
+                    cancel,
+                    emit_fn,
+                    auth=auth,
+                    transcribe_model=args.transcribe,
+                    allow_download=args.allow_download,
+                    export_json=args.export_json,
+                    export_csv=args.export_csv,
+                )
+            except KeyboardInterrupt:
+                cancel.event.set()
+                return 130
+            if args.json_only:
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 1 if summary["status"] in ("failed", "partial") else 0
         if args.command == "clean-partials":
             from .maintenance import staging
 
