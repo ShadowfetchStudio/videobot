@@ -20,7 +20,8 @@ a.datas = [entry for entry in a.datas if needed(entry)]
 pyz=PYZ(a.pure)
 exe=EXE(pyz,a.scripts,[],exclude_binaries=True,name='VideoBot',console=False)
 coll=COLLECT(exe,a.binaries,a.datas,name='VideoBot')
-import sys
+import json, sys
 if sys.platform=='darwin':
+    _version = json.loads((root/'build/build-info.json').read_text(encoding='utf-8'))['version']
     app=BUNDLE(coll,name='VideoBot.app',icon=str(root/'build/VideoBot.icns'),bundle_identifier='com.shadowfetchstudio.videobot',
-               info_plist={'CFBundleShortVersionString':'2.4.0','NSHighResolutionCapable':True})
+               info_plist={'CFBundleShortVersionString':_version,'CFBundleVersion':_version,'NSHighResolutionCapable':True})
