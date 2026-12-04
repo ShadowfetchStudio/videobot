@@ -268,7 +268,14 @@ class Downloader:
                 try:
                     while True:
                         self.cancel.check()
-                        self.budget(work, sum(p.stat().st_size for p in work.rglob("*") if p.is_file()))
+                        used = 0
+                        for p in work.rglob("*"):
+                            try:
+                                if p.is_file():
+                                    used += p.stat().st_size
+                            except FileNotFoundError:
+                                continue
+                        self.budget(work, used)
                         chunk = incoming.read()
                         buffer += chunk
                         lines = buffer.split("\n")

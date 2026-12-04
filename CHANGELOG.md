@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.5.0 — Workflow Studio UI & Stack Pipeline
+
+- **Streamlined Workflow Studio UI (zero capabilities removed):**
+  - Added a compact inline Quick-Workflow bar on Tab 1 (`1 Add sources`) with live preset switching (`Source archive`, `Editing H.264`, `Audio MP3`, and custom saved profiles), shortened destination/format summary, one-click **Folder…**, and **All options…** jump to Settings.
+  - Added one-step **Quick Download** (inspect → queue → download immediately) and **Paste** clipboard buttons alongside **Inspect URLs** and **Import file**.
+  - Added Library **Copy path** and **Copy JSON** actions to hand off completed media bundles (`job_id`, `title`, `output`, `manifest`, `project`, `tags`, with query parameters redacted) directly into editors, shell scripts, or AI agent stacks.
+  - Replaced redundant double-scrolling and stacked full-width header buttons with a clean header (`Tools ready` pill, `Check tools`, `Settings`, `Help`), a framed Preview & Action card kept above the fold, and modernized Dark & Light themes.
+- **Composable Workflow & Stack CLI:**
+  - Added `videobot pipeline` supporting URL arguments, `--stdin`, and `--from-file`, saved `--profile` selection, optional local `--transcribe tiny|base|small`, optional `--export-json` / `--export-csv`, URL deduplication, and single-document redacted `--json` output for shell/jq/agent pipelines.
+  - Added `videobot profiles list` and `videobot profiles show <name>` for discovering saved presets from automation scripts.
+- **Reliability & Testing:**
+  - Fixed a transient `FileNotFoundError` race in `Downloader._ytdlp` when calculating workspace budget while HLS/fragmented downloads rename or delete `.part-Frag*` files.
+  - Ensured loopback `NO_PROXY` hygiene in local test fixtures and added end-to-end pipeline, security (embedded-credential refusal), and desktop workflow UI tests (`tests/test_workflow_250.py`).
+
 ## 2.4.0 — Mac download workflow
 
 - Start checked downloads directly from inspection or queue them for later. Scheduled items keep their start times.

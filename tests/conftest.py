@@ -9,6 +9,12 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+for _key in ("NO_PROXY", "no_proxy"):
+    _existing = [item.strip() for item in os.environ.get(_key, "").split(",") if item.strip()]
+    for _host in ("127.0.0.1", "localhost"):
+        if _host not in _existing:
+            _existing.append(_host)
+    os.environ[_key] = ",".join(_existing)
 
 
 @pytest.fixture
