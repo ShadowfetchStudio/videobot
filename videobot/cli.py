@@ -295,7 +295,9 @@ def main(argv=None):
     pipe.add_argument("--max-pages", type=int)
     pipe.add_argument("--cookie-file", default="")
     pipe.add_argument("--cookie-browser", default="")
-    pipe.add_argument("--transcribe", choices=["tiny", "base", "small"], default="", help="Transcribe completed downloads")
+    pipe.add_argument(
+        "--transcribe", choices=["tiny", "base", "small"], default="", help="Transcribe completed downloads"
+    )
     pipe.add_argument("--allow-download", action="store_true", help="Allow first-use speech model download")
     pipe.add_argument("--export-json", default="", help="Write library manifest JSON after completion")
     pipe.add_argument("--export-csv", default="", help="Write library manifest CSV after completion")
